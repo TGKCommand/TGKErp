@@ -710,7 +710,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.194';
+const TGK_ERP_VERSION = 'v23.195';
 const TGK_ERP_BUILD_DATE = '2026-11-18';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -31115,7 +31115,7 @@ function renderWorkOrder(){
         const _blocked=_deps&&_deps.length;
         return `<tr${_blocked?' style="background:rgba(220,38,38,.05)"':''}>
           <td class="pn" style="color:var(--teal)">${a.pn?dispPn(a):pn}${_blocked?`<div style="margin-top:2px"><span class="pill" style="background:var(--red);color:#fff;font-size:8.5px;font-weight:700">BUILD FIRST</span> <span class="t3xs" style="color:var(--red)">needs ${_depsDisp.join(', ')}</span></div>`:''}</td>
-          <td class="t2s">${a.description||''}</td>
+          <td class="t2s">${a.description||''}${woOpenChip(pn)}</td>
           <td style="white-space:nowrap"><div style="display:flex;align-items:center;gap:6px"><input class="qty-input" style="width:56px" type="number" min="1" value="${qty}" onchange="S.workOrderBuilds['${pn}']=Math.max(1,+this.value||1);render()">${(()=>{
             const sp=(S.workOrderSplit||{})[pn];
             if(!sp||(sp.run+sp.restock)!==qty||!sp.restock)return '';
@@ -31216,9 +31216,50 @@ function _woKeepLinked(rows){
   });
   return out;
 }
+/* ================= [v23.195] OPEN ORDERS ON AN ASSEMBLY (Production work order) =================
+   Which orders are waiting on an assembly, not just how many units. "Open" is exactly the rule the demand number uses (_isOpenDemandStatus: Open, Packed, Partial = what is left to ship, On Hold),
+   under any SKU form of the item, so this list always adds up to openOrderDemand(). Oldest order first. Printed on the Build Sheet, and shown as a chip on the build screen. */
+function woOpenOrderIndex(fresh){
+  var stamp=(S.sales?S.sales.length:0)+'|'+(S._seriesBump||0);
+  if(!fresh&&S._woOO&&S._woOO.stamp===stamp&&S._woOO.arr===S.sales)return S._woOO.idx;
+  var by={};
+  (S.sales||[]).forEach(function(s){
+    if(!s||!s.pn||!_isOpenDemandStatus(s.fulfillment_status))return;
+    var k=(_canonItem(s.pn)||{}).pn||s.pn,q=s.qty||1;
+    if(String(s.fulfillment_status||'').toLowerCase()==='partial')q=Math.max(0,q-(Number(s.qty_shipped)||0));
+    if(q<=0)return;
+    var ok=String(s.order_number||s.id),m=by[k]||(by[k]={}),o=m[ok];
+    if(!o)o=m[ok]={order:s.order_number||'(no #)',customer:s.customer_name||'',qty:0,date:s.sale_date||'',status:s.fulfillment_status||'Open',flagged:false};
+    o.qty+=q;if(!o.customer&&s.customer_name)o.customer=s.customer_name;if(s.sale_date&&(!o.date||s.sale_date<o.date))o.date=s.sale_date;
+    if((s.fulfillment_status||'')==='On Hold')o.status='On Hold';
+    if(s.risk_flagged)o.flagged=true;
+  });
+  var idx={};
+  Object.keys(by).forEach(function(k){idx[k]=Object.keys(by[k]).map(function(x){return by[k][x];}).sort(function(a,b){return String(a.date||'9999').localeCompare(String(b.date||'9999'))||String(a.order).localeCompare(String(b.order));});});
+  S._woOO={stamp:stamp,arr:S.sales,idx:idx};return idx;
+}
+function woOpenOrdersFor(pn,idx){var k=(_canonItem(pn)||{}).pn||pn;return (idx||woOpenOrderIndex())[k]||[];}
+function woOpenChip(pn){
+  var L=woOpenOrdersFor(pn);if(!L.length)return '';
+  var u=L.reduce(function(t,o){return t+o.qty;},0);
+  return '<div style="margin-top:2px"><span class="pill pill-orange" style="font-size:9px;font-weight:700" title="'+escHtml(L.slice(0,12).map(function(o){return o.order+' x'+o.qty+(o.status!=='Open'?' ('+o.status+')':'');}).join('\n'))+'">'+L.length+' open order'+(L.length===1?'':'s')+' &middot; '+u+' unit'+(u===1?'':'s')+'</span></div>';
+}
+window.woOpenOrdersFor=woOpenOrdersFor;window.woOpenChip=woOpenChip;
 function printWorkOrder(){
   const builds=sortWorkOrderBuilds(Object.entries(S.workOrderBuilds||{}).map(([pn,qty])=>({pn,qty:parseInt(qty)||1})));
   const today=new Date().toLocaleDateString('en-US',{weekday:'long',year:'numeric',month:'long',day:'numeric'});
+  // [v23.195] the open orders on each assembly, worked out fresh for this print
+  const _woOO=woOpenOrderIndex(true);
+  const _ooUnits=(L)=>L.reduce((t,o)=>t+o.qty,0);
+  const _ooCell=(pn)=>{const L=woOpenOrdersFor(pn,_woOO);if(!L.length)return '<span style="color:#888">none</span>';const hold=L.filter(o=>o.status==='On Hold').length,fl=L.filter(o=>o.flagged).length;
+    return '<b>'+L.length+'</b> order'+(L.length===1?'':'s')+' &middot; <b>'+_ooUnits(L)+'</b> unit'+(_ooUnits(L)===1?'':'s')+(hold?'<div style="font-size:8px;font-weight:700;color:#b45309">'+hold+' on hold</div>':'')+(fl?'<div style="font-size:8px;font-weight:700;color:#b91c1c">'+fl+' flagged</div>':'');};
+  const _ooBlock=(pn,qty,a)=>{const L=woOpenOrdersFor(pn,_woOO),oh=Number(a.total_on_hand)||0;
+    if(!L.length)return '<div style="font-size:9px;color:#555;margin:2px 0 6px"><b>OPEN ORDERS:</b> none</div>';
+    const u=_ooUnits(L),shown=L.slice(0,12),fmt=(d)=>{try{return d?localDateFromDateOnly(d).toLocaleDateString('en-US',{month:'numeric',day:'numeric',year:'2-digit'}):'';}catch(e){return String(d||'');}};
+    return '<div style="border:1.5px solid #000;padding:3px 6px 1px;margin:4px 0 6px"><div style="font-size:9px;font-weight:800;letter-spacing:.05em;text-transform:uppercase;margin-bottom:2px">Open orders: '+L.length+' order'+(L.length===1?'':'s')+' &middot; '+u+' unit'+(u===1?'':'s')+' <span style="font-weight:400;text-transform:none;letter-spacing:0">(on hand '+oh+' &middot; building '+qty+')</span></div>'
+      +'<table style="margin-bottom:3px"><thead><tr><th>Order</th><th>Customer</th><th style="text-align:center">Qty</th><th>Placed</th><th>Status</th></tr></thead><tbody>'
+      +shown.map(o=>'<tr><td><b>'+escHtml(o.order)+'</b></td><td>'+escHtml(o.customer||'')+'</td><td style="text-align:center"><b>'+o.qty+'</b></td><td>'+escHtml(fmt(o.date))+'</td><td>'+escHtml(o.status)+(o.flagged?' <b style="color:#b91c1c">FLAGGED</b>':'')+'</td></tr>').join('')
+      +(L.length>shown.length?'<tr><td colspan="5" style="color:#555">+ '+(L.length-shown.length)+' more order'+(L.length-shown.length===1?'':'s')+' (see Sales Orders)</td></tr>':'')+'</tbody></table></div>';};
 
   const _woDepMap={};
   (function(){ // one dependency computation shared by both the summary table and the BOM blocks
@@ -31228,7 +31269,7 @@ function printWorkOrder(){
   // Same three-tier grouping as the Assemblies list and the summary table above: Hardware
   // Packs, then Subassemblies, then Finished Goods. One order used everywhere in this document
   // rather than the BOM pick-lists following build sequence while the summary follows tier.
-  const _woRow=({pn,qty,_p,_deps,_depsDisp})=>{const a=asmByPn(pn)||{};const _disp=a.pn?dispPn(a):pn;const _pp=_p||workOrderPriority(pn,qty);const _plab=workOrderPriorityLabel(_pp);const _sup=(a.use_new_sku&&a.new_sku&&a.pn!==_disp)?'<div style="font-size:8px;color:#999;font-weight:normal">'+escHtml(a.pn)+'</div>':'';const _bf=(_deps&&_deps.length)?'<div style="font-size:8px;font-weight:700;color:#c00">BUILD FIRST: '+escHtml(_depsDisp.join(', '))+'</div>':'';return`<tr><td class="check">&#9744;</td><td style="font-size:8px;font-weight:700;letter-spacing:.04em">${_plab}${_pp.tier===5?`<div style="font-weight:400;color:#666">short ${_pp.shortBy}</div>`:''}</td><td><b>${escHtml(_disp)}</b>${_sup}${_bf}</td><td>${escHtml(a.description||'')}</td><td><b>${qty}</b></td></tr>`;};   // one build row (priority, SKU, description, qty): used by the cover table and by each section's own list
+  const _woRow=({pn,qty,_p,_deps,_depsDisp})=>{const a=asmByPn(pn)||{};const _disp=a.pn?dispPn(a):pn;const _pp=_p||workOrderPriority(pn,qty);const _plab=workOrderPriorityLabel(_pp);const _sup=(a.use_new_sku&&a.new_sku&&a.pn!==_disp)?'<div style="font-size:8px;color:#999;font-weight:normal">'+escHtml(a.pn)+'</div>':'';const _bf=(_deps&&_deps.length)?'<div style="font-size:8px;font-weight:700;color:#c00">BUILD FIRST: '+escHtml(_depsDisp.join(', '))+'</div>':'';return`<tr><td class="check">&#9744;</td><td style="font-size:8px;font-weight:700;letter-spacing:.04em">${_plab}${_pp.tier===5?`<div style="font-weight:400;color:#666">short ${_pp.shortBy}</div>`:''}</td><td><b>${escHtml(_disp)}</b>${_sup}${_bf}</td><td>${escHtml(a.description||'')}</td><td><b>${qty}</b></td><td>${_ooCell(pn)}</td></tr>`;};   // one build row (priority, SKU, description, qty): used by the cover table and by each section's own list
   const _woGroups=groupWorkOrderBuilds(builds);
   let _secNo=0;
   const asmSections=_woGroups.map(g=>{
@@ -31264,13 +31305,14 @@ function printWorkOrder(){
         </div>`:'';
     return`<div class="asm-block"><h3>${escHtml(asmDisp)} &times; ${qty}<span style="font-weight:normal;font-size:9.5px"> &mdash; ${escHtml(a.description||'')}</span><span class="wo-tag">${_tierTag}</span></h3>
     ${_bfWarn}
+    ${_ooBlock(pn,qty,a)}
     <table><thead><tr><th class="check"></th><th>Part #</th><th>Description</th><th>Bin</th><th style="text-align:center">Per Unit</th><th>Need</th><th>Have</th><th>Short</th></tr></thead><tbody>
     ${lines.map(c=>`<tr><td class="check">&#9744;</td><td${c.installOn?' style="padding-left:16px"':''}>${c.installOn?'&#8627; ':''}<b>${escHtml(c.dispPn||c.pn)}</b>${c.dispPn&&c.dispPn!==c.pn?'<div style="font-size:8px;color:#999;font-weight:normal">'+escHtml(c.pn)+'</div>':''}${c.installOn?'<div style="font-size:8px;color:#0b7285;font-weight:700">install on '+escHtml(c.installOn)+(c.reqd?'':' (reminder)')+'</div>':''}${c.takes?'<div style="font-size:8px;color:#0b7285;font-weight:700">takes: '+escHtml(c.takes)+'</div>':''}</td><td>${escHtml(c.desc)}</td><td style="font-family:monospace">${c.bin||'&mdash;'}</td><td style="text-align:center;color:#666">${c.perUnit}</td><td><b>${c.need}</b></td><td class="${c.have>=c.need?'ok':'short'}">${c.have}</td><td class="short">${c.short||''}</td></tr>`).join('')}
     </tbody></table></div>`;
     }).filter(Boolean).join('');
       const _n=g.rows.length;
   return`<div class="wo-section"><div class="wo-banner"><span class="t">${escHtml(g.label)}</span><span class="m">Section ${_secNo} of ${_woGroups.length} &middot; ${_n} build${_n!==1?'s':''} &middot; ${today}</span></div>
-<table><thead><tr><th class="check">&#10003;</th><th style="width:58px">Priority</th><th>SKU</th><th>Description</th><th>Qty to Build</th></tr></thead><tbody>${g.rows.map(_woRow).join('')}</tbody></table>
+<table><thead><tr><th class="check">&#10003;</th><th style="width:58px">Priority</th><th>SKU</th><th>Description</th><th>Qty to Build</th><th style="width:74px">Open Orders</th></tr></thead><tbody>${g.rows.map(_woRow).join('')}</tbody></table>
 ${_rows?`<div class="section-title">Component Pick Lists</div>${_rows}`:'<p class="wo-note">No bill of materials on file for these builds, so there is no pick list for this section.</p>'}</div>`;
   }).join('');
 
@@ -43190,6 +43232,31 @@ function slCsv(){
  vis.forEach(function(r){rows.push([String(r.printed_at||'').slice(0,10),r.dealer_name,r.order_number,r.po,r.terms,r.amount==null?'':Number(r.amount).toFixed(2),r.print_count||1,r.status==='invoiced'?'Invoiced':'To bill',r.invoice_no||'',r.billed_at||'']);});
  dnDownload('billing-slips-'+centralDateOnly()+'.csv',rows.map(function(r){return r.map(dnCsvCell).join(',');}).join('\r\n')+'\r\n');
 }
+/* ================= [v23.195] FLAGGED ORDERS ON THE PACKING SLIP =================
+   An order Shopify flagged (INVESTIGATE or CANCEL: sales.risk_flagged / risk_level, any line of the order) says so across the top of its packing slip, in Shopify's own word,
+   with what staff have done about it (Support Center > Flagged Orders): not verified yet, waiting on the customer, verified, or cancelled after review.
+   The review status is read fresh just before printing, so a slip never says "not verified" for an order staff verified a minute ago. */
+function _slipFlagBannerHtml(lines){
+  var fl=(lines||[]).filter(function(l){return l&&l.risk_flagged;});if(!fl.length)return '';
+  var esc=_packingSlipEsc,lvl=String((fl.find(function(l){return l.risk_level;})||{}).risk_level||'').trim(),
+      num=String((lines[0]||{}).order_number||'').replace(/^#/,''),fo=((typeof flagMap==='function'?flagMap():{})||{})[num]||null,st=fo?String(fo.status||''):'';
+  var done=(st==='confirmed'),gone=(st==='cancelled');
+  var label=done?'FLAGGED \u00b7 VERIFIED':(gone?'FLAGGED \u00b7 CANCELLED':'FLAGGED');
+  var sub=done?'Shopify flagged this order. Staff verified it with the customer'+(fo.decided_by?' ('+esc(fo.decided_by)+')':'')+' and released it.'
+    :gone?'Shopify flagged this order. Staff cancelled and refunded it after review.'
+    :'Shopify flagged this order for fraud review. '+(st==='awaiting_customer'?'Waiting for the customer to reply.':(st==='confirming'||st==='cancelling'?'A decision is being processed.':'Not verified yet.'))+' Check Flagged Orders in the Support Center before this ships.';
+  return '<div class="slip-flag" style="border-bottom:3px solid #111"><div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:8px 18px;background:'+(done?'#166534':(gone?'#444':'#b91c1c'))+';color:#fff">'
+    +'<span style="border:2.5px solid #fff;padding:2px 12px;font-weight:900;font-size:var(--t-xl);letter-spacing:.14em;white-space:nowrap">'+label+'</span>'
+    +(lvl?'<span style="font-weight:900;font-size:var(--t-xl);letter-spacing:.1em">'+esc(lvl).toUpperCase()+'</span>':'')
+    +'<span style="flex:1;min-width:190px;font-size:var(--t-md);font-weight:700;line-height:1.35">'+sub+'</span></div></div>';
+}
+async function _slipFlagsFresh(groups){
+  try{
+    if(!(groups||[]).some(function(ls){return (ls||[]).some(function(l){return l&&l.risk_flagged;});}))return;
+    if(S._flagLoading){for(var i=0;i<20&&S._flagLoading;i++)await new Promise(function(r){setTimeout(r,100);});return;}
+    if(!S._flagAt||Date.now()-S._flagAt>20000)await flagLoad();
+  }catch(e){}
+}
 function _packingSlipWrapHtml(lines,pr,forcePx){
   if(!lines||!lines.length)return '';
   var esc=_packingSlipEsc;
@@ -43240,6 +43307,7 @@ function _packingSlipWrapHtml(lines,pr,forcePx){
   }).join('');
 
   return '<div class="wrap">'
+    +_slipFlagBannerHtml(lines)
     +_slipBillBannerHtml(_slipBillInfo(lines,pr))
     +'<div style="position:relative;padding:10px 18px 9px;display:flex;align-items:flex-start;justify-content:space-between;border-bottom:1px solid var(--border)">'
     +'<div style="position:absolute;bottom:0;left:0;right:0;height:3px;background:'+GR+'"></div>'
@@ -43325,6 +43393,7 @@ async function printPackingSlip(orderNum,saleId){
  var w=_slipOpenWindow();
  if(!w)return;
  try{
+  await _slipFlagsFresh([lines]);
   var priced=await _slipPricesFor([lines]);
   var wrap=_packingSlipWrapHtml(lines,priced.get(lines[0].order_number));
   if(!wrap){try{w.close();}catch(e){}toast('Nothing to print \u2014 all lines are cancelled or refunded');return;}
@@ -43351,6 +43420,7 @@ async function bulkPrintPackingSlips(){
  var w=_slipOpenWindow();
  if(!w)return;
  try{
+  await _slipFlagsFresh(groups.map(function(g){return g.lines;}));
   var priced=await _slipPricesFor(groups.map(function(g){return g.lines;}));
   var wraps=[],skipped=[],items=[];
   groups.forEach(function(g){
