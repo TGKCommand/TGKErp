@@ -710,7 +710,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.195';
+const TGK_ERP_VERSION = 'v23.196';
 const TGK_ERP_BUILD_DATE = '2026-11-18';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -14290,6 +14290,30 @@ async function releaseHeld(rows: any[]): Promise&lt;void&gt; {
 }
 // [v23.112] ORDER STATUS: what ShipStation itself says about an order, for screens that want to show it beside the ERP's own status (Dealer Orders). Read only.
 // An order can be several ShipStation records under one number (a split): the summary says what the whole order is doing.
+// [v23.113] CUSTOMS LINES THE MOMENT AN INTERNATIONAL ORDER ARRIVES. ShipStation tells this function about every order it imports or updates (ORDER_NOTIFY). For the ones that are international and
+// still waiting to ship (or on hold) it now asks the customs-fill function to put the customs lines on them AT ONCE, instead of leaving it to the 5-minute schedule, so the lines are there before
+// anyone opens the order. The schedule stays as the safety net. The call runs in the background (the webhook still answers straight away), a failure only means the schedule does it, and
+// customs-fill applies its own rules (the on/off switch, hand edits, ignored and undone orders, all-or-nothing). Same "international" test as customs-fill: not the US, or a US territory / military address.
+const SS_CUSTOMS_STATES = ['PR', 'GU', 'VI', 'AS', 'MP', 'FM', 'MH', 'PW', 'AA', 'AE', 'AP']
+function ssNeedsCustoms(o: any): boolean {
+  if (!['awaiting_shipment', 'on_hold'].includes(String(o?.orderStatus || ''))) return false
+  const c = String(o?.shipTo?.country || '').trim().toUpperCase()
+  if (!c) return false
+  if (c !== 'US' &amp;&amp; c !== 'USA' &amp;&amp; c !== 'UNITED STATES') return true
+  return SS_CUSTOMS_STATES.includes(String(o?.shipTo?.state || '').trim().toUpperCase())
+}
+function queueCustomsFill(orders: any[]): void {
+  try {
+    const nums = [...new Set(orders.filter(ssNeedsCustoms).map((o: any) =&gt; stripHash(String(o.orderNumber || '')).trim()).filter(Boolean))].slice(0, 10) as string[]
+    if (!nums.length) return
+    let base = Deno.env.get('SUPABASE_URL') || ''
+    while (base.endsWith('/')) base = base.slice(0, -1)
+    const call = fetch(base + '/functions/v1/customs-fill', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '') }, body: JSON.stringify({ action: 'new_order', order_numbers: nums }) })
+      .then(async (r) =&gt; { console.log('[SS] customs-fill for', nums.join(','), '-&gt;', r.status, (await r.text().catch(() =&gt; '')).slice(0, 240)) })
+      .catch((e) =&gt; console.log('[SS] customs-fill call failed (the 5-minute schedule will cover it):', String((e as any)?.message || e)))
+    try { (globalThis as any).EdgeRuntime?.waitUntil?.(call) } catch (_) { /* the call still runs; it may only be cut short once the response has been sent */ }
+  } catch (e) { console.log('[SS] customs-fill could not be queued:', String((e as any)?.message || e)) }
+}
 function ssSummary(recs: any[]): string {
   if (!recs.length) return 'not_found'
   const live = recs.filter((o: any) =&gt; String(o.orderStatus) !== 'cancelled')
@@ -15034,7 +15058,7 @@ async function voidSweep(): Promise&lt;any&gt; {
 // [v23.77 #1] Who may call this function's ACTIONS (webhooks are separate and never gated). Mode comes from
 // the EDGE_AUTH_MODE secret: 'log' (default - allow, but record every call without an ERP login in error_log
 // so you can see which tool still needs updating), 'enforce' (refuse them), 'off'.
-const EDGE_BUILD = 'v23.112'
+const EDGE_BUILD = 'v23.113'
 const _gateLogged: Record&lt;string, number&gt; = {}
 async function authGate(req: Request, fn: string, action: string): Promise&lt;Response | null&gt; {
   const mode = (Deno.env.get('EDGE_AUTH_MODE') || 'log').toLowerCase()
@@ -16312,6 +16336,7 @@ async function handleRequest(req: Request): Promise&lt;Response&gt; {
   }
   if (resource_type === 'ORDER_NOTIFY') {
     const orders = Array.isArray(data?.orders) ? data.orders : (data?.orderNumber ? [data] : [])
+    queueCustomsFill(orders)   // [v23.113] customs lines on a new international order at once
     for (const order of orders) {
       if (!order.orderNumber) continue
       const rawNum = stripHash(order.orderNumber)
@@ -33669,7 +33694,7 @@ window.renderDataGapsPanel=renderDataGapsPanel;window.dataGapRows=dataGapRows;
 // version ships, so a missed redeploy shows up instead of hiding.
 // ===================================================================================================
 var EDGE_EXPECTED_BUILD='v23.79';
-var EDGE_EXPECTED={'shopify-orders':'v23.88','shipstation-ship':'v23.112','ops-cron':'v1.5','flagged-orders':'v1.1','customs-sync':'v1.0','customs-fill':'v1.5','po-email':'v1.3'}; // per function: each is redeployed only when it changes
+var EDGE_EXPECTED={'shopify-orders':'v23.88','shipstation-ship':'v23.113','ops-cron':'v1.5','flagged-orders':'v1.1','customs-sync':'v1.0','customs-fill':'v1.6','po-email':'v1.3'}; // per function: each is redeployed only when it changes
 async function checkEdgeVersions(){
   S._edgeVers={checking:true};render();
   var out={};
@@ -34667,7 +34692,7 @@ function custFillJob(){var O=S.ops;return O&&O.jobs?O.jobs.find(function(j){retu
 async function custFillAutoOn(on){
   var r=await db.from('ops_jobs').update({enabled:!!on}).eq('name','customs_fill');
   if(r&&r.error){toast('Could not change it: '+r.error.message,6000);return;}
-  toast(on?'Automatic customs fill is ON: every new international order is filled within about 5 minutes':'Automatic customs fill is OFF',6000);
+  toast(on?'Automatic customs fill is ON: every new international order is filled the moment ShipStation receives it, and everything is re-checked every 5 minutes':'Automatic customs fill is OFF',6000);
   try{await opsLoad(false);}catch(_e){}
   render();
 }
@@ -34792,7 +34817,7 @@ function _custSsTab(C,d){
 function _custFillSetup(){
   return '<details style="padding:6px 14px 12px;font-size:var(--t-sm)"><summary style="cursor:pointer;color:var(--text3)">Setup: database table and the customs-fill function</summary><div style="margin-top:6px">'
    +'<ol style="margin:6px 0 8px 18px;line-height:1.6"><li><button class="btn btn-sm" onclick="copyText(ERP_FILL_SQL,this)">Copy SQL</button> Run it in the Supabase SQL editor (after the two earlier setup scripts). It creates the table and the paused job.</li>'
-   +'<li>Deploy <b>customs-fill</b> (source below) and the new <b>ops-cron v1.1</b> (Integrations &gt; Background Jobs &gt; Setup). Secrets needed: SS_KEY, SS_SECRET, SHOPIFY_STORE, SHOPIFY_KEY.</li>'
+   +'<li>Deploy <b>customs-fill</b> (source below) and the new <b>ops-cron v1.1</b> (Integrations &gt; Background Jobs &gt; Setup). For new international orders to be filled the moment ShipStation receives them, also deploy <b>shipstation-ship v23.113</b>; without it they are filled by the 5-minute schedule. Secrets needed: SS_KEY, SS_SECRET, SHOPIFY_STORE, SHOPIFY_KEY.</li>'
    +'<li>Fill ONE order above and check it in ShipStation, then turn auto-fill on.</li></ol>'
    +'<div style="display:flex;align-items:center;gap:8px;margin:6px 0"><span class="pn">supabase/functions/customs-fill/index.ts</span><button class="btn btn-sm" style="margin-left:auto" onclick="copyText(ERP_FILL_SRC,this)">Copy</button></div>'
    +'<pre style="background:var(--bg1);border:1px solid var(--border);border-radius:var(--r-md);padding:12px;font-size:var(--t-xs);max-height:220px;overflow:auto;white-space:pre-wrap">'+escHtml(ERP_FILL_SRC)+'</pre></div></details>';
@@ -34866,7 +34891,7 @@ drop policy if exists "staff write" on customs_sku_rules;
 create policy "staff write" on customs_sku_rules for all to authenticated using (true) with check (true);
 `;
 var ERP_FILL_SRC=`// ============================================================================
-// SUPABASE EDGE FUNCTION: customs-fill          (function version v1.0)
+// SUPABASE EDGE FUNCTION: customs-fill          (function version v1.6)
 // ============================================================================
 // Puts the customs lines on every international ShipStation order, so staff never have to type an HS code, a country of
 // origin, a description or a value in ShipStation. The ERP is the source of truth:
@@ -34883,6 +34908,12 @@ var ERP_FILL_SRC=`// ===========================================================
 //                                                                              "limit" caps WRITES per run (ShipStation's rate limit); orders that are
 //                                                                              blocked, edited by hand or unchanged never use that budget, so a backlog of
 //                                                                              them can never starve newer orders
+//   POST { action: "new_order", order_numbers: ["10482"] }                  -> [v1.6] what shipstation-ship calls THE MOMENT ShipStation reports a new or updated international order, so the customs
+//                                                                              lines are there before anyone opens it. The schedule's rules, for just those orders (hand edits,
+//                                                                              ignored, undone and blocked orders are left alone), and the same switch: nothing happens while
+//                                                                              "Automatic customs fill" is OFF. It never writes without Shopify's real (discounted) prices: if
+//                                                                              Shopify cannot show the order yet it waits a few seconds and tries once more, then leaves the
+//                                                                              order for the schedule rather than declaring a pre-discount value.
 //   POST { action: "revert",  order_number: "10482" }                       -> puts back what ShipStation had before the fill
 //   POST { action: "ignore",  order_number: "10482", ignore?: true|false }   -> "I cannot fix this one": the server never touches it again and it drops
 //                                                                              out of the attention list; ignore:false puts it back
@@ -34915,11 +34946,11 @@ var ERP_FILL_SRC=`// ===========================================================
 // ============================================================================
 import { createClient } from 'npm:@supabase/supabase-js@2'
 
-const FUNCTION_VERSION = 'v1.5'
+const FUNCTION_VERSION = 'v1.6'
 const SS_BASE = 'https://ssapi.shipstation.com'
 const API_VERSION = '2024-01'
 const FILLABLE = ['awaiting_shipment', 'on_hold']
-const VAGUE = /^(auto(motive)?|car|vehicle|motor)?\s*(parts?|accessor(y|ies)|components?|items?|goods|products?|hardware|kit|misc(ellaneous)?)\.?$/i
+const VAGUE = /^(auto(motive)?|car|vehicle|motor)?\\s*(parts?|accessor(y|ies)|components?|items?|goods|products?|hardware|kit|misc(ellaneous)?)\\.?$/i
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
@@ -35022,7 +35053,7 @@ export function createHandler(deps: { env: Record<string, string | undefined>; f
     return map
   }
   function shopifyCreds() {
-    const store = String(env.SHOPIFY_STORE || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '')
+    const store = String(env.SHOPIFY_STORE || '').replace(/^https?:\\/\\//, '').replace(/\\/.*$/, '')
     let key = ''
     for (const n of ['SHOPIFY_KEY', 'SHOPIFY_ADMIN_TOKEN', 'SHOPIFY_ADMIN_API_TOKEN', 'SHOPIFY_ACCESS_TOKEN', 'SHOPIFY_API_ACCESS_TOKEN', 'SHOPIFY_TOKEN']) { const v = String(env[n] || '').trim(); if (v) { key = v; break } }
     return store && key ? { store, key } : null
@@ -35041,7 +35072,7 @@ export function createHandler(deps: { env: Record<string, string | undefined>; f
       const byId = new Map<string, any>(), bySku = new Map<string, any[]>()
       for (const li of node.lineItems?.nodes || []) {
         const v = { discounted: parseFloat(li.discountedUnitPriceSet?.shopMoney?.amount), original: parseFloat(li.originalUnitPriceSet?.shopMoney?.amount), qty: li.quantity }
-        byId.set(String(li.id).replace(/^.*\//, ''), v)
+        byId.set(String(li.id).replace(/^.*\\//, ''), v)
         const sk = String(li.sku || '').trim().toLowerCase(); if (sk) bySku.set(sk, [...(bySku.get(sk) || []), v])
       }
       return { byId, bySku }
@@ -35053,7 +35084,7 @@ export function createHandler(deps: { env: Record<string, string | undefined>; f
   const realItems = (o: any) => (o.items || []).filter((i: any) => !i.adjustment && Number(i.quantity) > 0)
   const inputsCanon = (o: any, cat: Map<string, any>, rules: Map<string, any>) => JSON.stringify(realItems(o).map((i: any) => { const k = String(i.sku || '').trim().toLowerCase(), c = cat.get(k), ru = c ? null : rules.get(k); return [k, i.quantity, i.unitPrice, c ? [hsDigits(c.hs_code), c.customs_origin, c.customs_description] : (ru ? [ru.mode, hsDigits(ru.hs_code), ru.customs_origin, ru.customs_description] : null)] }))
 
-  async function evaluate(order: any, rec: any, cat: Map<string, any>, rules: Map<string, any>, opts: { force?: boolean; shop?: boolean } = {}): Promise<Ev> {
+  async function evaluate(order: any, rec: any, cat: Map<string, any>, rules: Map<string, any>, opts: { force?: boolean; shop?: boolean; requireShop?: boolean } = {}): Promise<Ev> {
     const num = String(order.orderNumber), existingItems = order.internationalOptions?.customsItems || []
     const base: Ev = { number: num, orderId: order.orderId, status: order.orderStatus, country: String(order.shipTo?.country || ''), decision: '', lines: [], excluded: [], missing: [], warnings: [], existing: existingItems, canon_existing: canonItems(existingItems), inputs_canon: inputsCanon(order, cat, rules) }
     if (!FILLABLE.includes(order.orderStatus)) return { ...base, decision: 'skip', note: 'The order is ' + order.orderStatus + ': only orders awaiting shipment or on hold are filled' }
@@ -35083,6 +35114,9 @@ export function createHandler(deps: { env: Record<string, string | undefined>; f
     if (!lines.length) return { ...base, decision: 'skip', excluded, note: 'Every item on this order is shipped by the vendor: no customs lines are needed from us' }
     // 2) the value actually paid per unit
     const shop = opts.shop === false ? null : await shopifyLines(num), warnings: string[] = []
+    // [v1.6] the instant call must not guess: a brand-new order may not be searchable in Shopify for a few seconds, and a value declared from ShipStation's price could be BEFORE discounts
+    // (and, once written, would never be revisited because nothing about the order changed). Leave it for the schedule, which has no such rush.
+    if (!shop && opts.requireShop && shopifyCreds()) return { ...base, decision: 'deferred', lines, excluded, goods_total, note: 'Shopify cannot show this order\\'s prices yet: it will be filled in a few minutes' }
     if (!shop) warnings.push('Shopify prices could not be read: the ShipStation unit price was used, which may be BEFORE discounts')
     for (const l of lines) {
       const sl: any = shop && ((l.lineItemKey && shop.byId.get(String(l.lineItemKey))) || (shop.bySku.get(l.sku.toLowerCase()) || [])[0])
@@ -35107,10 +35141,10 @@ export function createHandler(deps: { env: Record<string, string | undefined>; f
   const BILL_LABEL: Record<string, string> = { my_other_account: 'My other account', third_party: 'a third party', recipient: 'the recipient' }
   const billToMessage = (order: any) => {
     const party = String(order?.advancedOptions?.billToParty || '').toLowerCase()
-    return 'This order\'s "Bill to" setting is ' + (BILL_LABEL[party] || party || 'set') + ', but ShipStation has no account saved for it, so ShipStation refuses ANY change to the order through its API. Nothing was changed. Fix it in ShipStation: open order ' + order.orderNumber + ' > Advanced options > Bill to, pick the account (or "My account"), save, then press Retry here. If many orders have this, look at the Automation Rule that sets it.'
+    return 'This order\\'s "Bill to" setting is ' + (BILL_LABEL[party] || party || 'set') + ', but ShipStation has no account saved for it, so ShipStation refuses ANY change to the order through its API. Nothing was changed. Fix it in ShipStation: open order ' + order.orderNumber + ' > Advanced options > Bill to, pick the account (or "My account"), save, then press Retry here. If many orders have this, look at the Automation Rule that sets it.'
   }
   /** ShipStation's raw validation text -> something a person can act on. */
-  const friendlyError = (raw: string, order: any) => (/billTo\w*['"]?\s+is required/i.test(raw) || /billToParty/i.test(raw)) ? billToMessage(order) : 'ShipStation refused the update: ' + raw.slice(0, 180)
+  const friendlyError = (raw: string, order: any) => (/billTo\\w*['"]?\\s+is required/i.test(raw) || /billToParty/i.test(raw)) ? billToMessage(order) : 'ShipStation refused the update: ' + raw.slice(0, 180)
   async function postOrder(body: any): Promise<any> { return ss('/orders/createorder', { method: 'POST', body: JSON.stringify(body) }) }
   async function applyFill(order: any, ev: Ev): Promise<{ ok: boolean; error?: string; reverted?: boolean }> {
     // "Bill to: my other account" with no account saved can never be re-saved through the API: say so up front instead of making a call that will be refused
@@ -35184,7 +35218,8 @@ export function createHandler(deps: { env: Record<string, string | undefined>; f
         if (mode === 'scan' && rec?.status === 'reverted') { bump('skipped'); continue }
         if (mode === 'scan' && evals <= 0) { bump('deferred'); continue }
         if (mode === 'scan') evals--
-        const ev = await evaluate(order, rec, cat, rules, { force: opts.force })
+        const ev = await evaluate(order, rec, cat, rules, { force: opts.force, requireShop: !!(opts as any).requireShop })
+        if (ev.decision === 'deferred') { bump('deferred'); results.push(publicEv(ev)); continue }   // [v1.6] nothing saved, nothing written: the schedule will pick it up
         if (mode === 'preview') { results.push(publicEv(ev)); continue }
         if (ev.decision === 'skip') {
           bump('skipped')
@@ -35276,7 +35311,7 @@ export function createHandler(deps: { env: Record<string, string | undefined>; f
   // ------------------------------------------------------------------ HTTP
   /** Returns who is calling ("server" for the schedule, otherwise the signed-in user's email), or null if not allowed. */
   async function authorize(req: Request): Promise<string | null> {
-    const tok = (req.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '')
+    const tok = (req.headers.get('Authorization') || '').replace(/^Bearer\\s+/i, '')
     if (!tok) return null
     if (safeEqual(tok, SERVICE)) return 'server'
     try { const r = await db.auth.getUser(tok); const u = r && r.data && r.data.user; return u ? String(u.email || u.id || 'staff') : null } catch (_) { return null }
@@ -35304,6 +35339,24 @@ export function createHandler(deps: { env: Record<string, string | undefined>; f
         const out = orders.length ? await run(body.action, orders, { force: !!body.force }) : { counts: {}, results: [] }
         return reply({ ok: true, ...out, not_found: notFound })
       }
+      if (body.action === 'new_order') {
+        const nums = cleanNums(body.order_numbers).slice(0, 10)
+        if (!nums.length) return reply({ error: 'Give at least one order number' }, 400)
+        // the same switch as the schedule: Customs > Automatic customs fill
+        const sw: any = await db.from('ops_jobs').select('enabled').eq('name', 'customs_fill').limit(1)
+        if (!(sw && !sw.error && sw.data && sw.data[0] && sw.data[0].enabled === true)) return reply({ ok: true, skipped: 'Automatic customs fill is OFF (or not set up), so new orders are left alone' })
+        const wanted = async (ns: string[]): Promise<any[]> => { const o: any[] = []; for (const n of ns) o.push(...(await ordersByNumber(n)).filter((x: any) => FILLABLE.includes(x.orderStatus) && isIntl(x))); return o }
+        let orders = await wanted(nums)
+        let out: any = orders.length ? await run('scan', orders, { dry: false, limit: 25, requireShop: true } as any) : { counts: {}, results: [] }
+        const later: string[] = out.results.filter((r: any) => r.decision === 'deferred').map((r: any) => String(r.number))
+        if (later.length) {   // Shopify's search can lag a few seconds behind a brand-new order: one more try
+          await wait(6000)
+          orders = await wanted(later)
+          const again: any = orders.length ? await run('scan', orders, { dry: false, limit: 25, requireShop: true } as any) : { counts: {}, results: [] }
+          out = { counts: { ...out.counts, deferred: again.counts.deferred || 0, filled: (out.counts.filled || 0) + (again.counts.filled || 0), blocked: (out.counts.blocked || 0) + (again.counts.blocked || 0), errors: (out.counts.errors || 0) + (again.counts.errors || 0), retried: later.length }, results: out.results.filter((r: any) => r.decision !== 'deferred').concat(again.results) }
+        }
+        return reply({ ok: true, ...out.counts, results: out.results.slice(0, 20) })
+      }
       if (body.action === 'scan') {
         const hours = Math.min(2160, Math.max(1, Number(body.hours) || 720)), limit = Math.min(50, Math.max(1, Number(body.limit) || 12))
         const listed = await listOrders(FILLABLE, new Date(now().getTime() - hours * 3600000).toISOString())
@@ -35312,7 +35365,7 @@ export function createHandler(deps: { env: Record<string, string | undefined>; f
         const closed = body.dry_run ? 0 : await settleClosed(new Set(listed.map((o: any) => String(o.orderNumber))))
         return reply({ ok: true, listed: listed.length, international: intl.length, ...out.counts, ...(closed ? { closed } : {}), results: out.results.slice(0, 40), dry_run: !!body.dry_run })
       }
-      return reply({ error: 'Say what to do: preview, fill, scan, revert or ignore' }, 400)
+      return reply({ error: 'Say what to do: preview, fill, scan, new_order, revert or ignore' }, 400)
     } catch (e: any) {
       log(body.action, 'failed', e && e.message)
       return reply({ ok: false, error: String((e && e.message) || e) }, e && e.http ? e.http : 502)
