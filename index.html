@@ -710,7 +710,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.198';
+const TGK_ERP_VERSION = 'v23.199';
 const TGK_ERP_BUILD_DATE = '2026-11-18';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -4314,7 +4314,7 @@ function renderParts(){
       <td class="txt-muted" style="font-size:var(--t-sm)">${escHtml(p.vendor||'')}</td>
       <td style="padding:4px 6px"><span class="bomtag ${catBomClass(p.category||'')}">${escHtml(p.category||'—')}</span></td>
       <td class="money-cost">${fc(p.unit_cost||0)}${Array.isArray(p.price_breaks)&&p.price_breaks.length?`<span title="${p.price_breaks.length} price tier${p.price_breaks.length!==1?'s':''}" style="font-size:var(--t-xs);color:var(--teal);background:var(--teal-dim);border-radius:var(--r-sm);padding:1px 4px;cursor:help;margin-left:3px">${p.price_breaks.length}T</span>`:''}</td>
-      <td class="money" style="color:${(p.total_unpckgd||0)<0?'var(--red)':'var(--text)'};font-weight:700">${fn(p.total_unpckgd||0)}</td>
+      <td class="money" style="color:${(p.total_unpckgd||0)<0?'var(--red)':'var(--text)'};font-weight:700">${fn(p.total_unpckgd||0)}${allocReservedTag(p.pn)}</td>
       <td class="money-neutral" title="auto from sales">${avgWk(p)>0?avgWk(p).toFixed(1):'-'}</td>
       <td><div class="stock-bar-wrap"><div class="stock-bar"><div class="stock-fill" style="width:${pct}%;background:${col}"></div></div><span class="wk-label" style="color:${col}">${w!==null?w+'w':'N/A'}</span></div></td>
       <td class="txt-muted">${ltWeeks(p)}w</td>
@@ -30377,14 +30377,14 @@ function stockAlloc(fresh){
   var idx={},bySku={};
   Object.keys(groups).forEach(function(k){
     var cl=groups[k],a=findAsm(k),p=a?null:_findPart(k),raw=a?(Number(a.total_on_hand)||0):(p?(Number(p.total_unpckgd)||0):null);
-    var info={pn:k,raw:raw,oh:raw===null?null:Math.max(0,raw),reserved:0,free:0,isAsm:!!a};bySku[k]=info;
+    var info={pn:k,raw:raw,oh:raw===null?null:Math.max(0,raw),reserved:0,free:0,isAsm:!!a,claims:[]};bySku[k]=info;
     cl.sort(_allocClaimSort);
     if(raw===null){cl.forEach(function(c){if(!c.gone)idx[c.id]={state:'untracked',need:c.qty,alloc:c.qty,full:true,stock:null,order:c.order,sku:k,heldBy:[],short:0,backorder:0,buildAlloc:0};});return;}
     var avail=info.oh,holders=[],froze=false;
     cl.forEach(function(c){
       if(c.tier>=2&&!froze){info.free=avail;froze=true;}
       var al=Math.min(avail,c.qty);avail-=al;
-      if(c.gone){if(al>0)holders.push({order:c.order,gone:true});return;}
+      if(c.gone){if(al>0)holders.push({order:c.order,gone:true});info.claims.push({tier:-1,date:c.date,order:c.order,id:String(c.id),alloc:al,rec:null});return;}
       var heldBy=[];
       if(al<c.qty)holders.forEach(function(h){if(!h.gone&&h.order!==c.order&&heldBy.indexOf(h.order)<0)heldBy.push(h.order);});
       var r={need:c.qty,alloc:al,full:al>=c.qty,stock:info.oh,order:c.order,sku:k,tier:c.tier,fs:c.fs,heldBy:heldBy,short:Math.max(0,c.qty-al),buildAlloc:0,backorder:0,hasBOM:false};
@@ -30392,7 +30392,7 @@ function stockAlloc(fresh){
       else if(c.tier===2||c.fs==='On Hold')r.state='hold';
       else r.state=al>=c.qty?'ready':(al>0?'partial':(heldBy.length?'waiting':'short'));
       if(al>0&&c.tier<=1)holders.push({order:c.order});
-      if(c.tier<=1)info.reserved+=al;
+      if(c.tier<=1){info.reserved+=al;info.claims.push({tier:c.tier,date:c.date,order:c.order,id:String(c.id),alloc:al,rec:r});}
       idx[c.id]=r;
     });
     if(!froze)info.free=avail;
@@ -30420,6 +30420,29 @@ function allocLine(l){
 }
 function allocCan(l,stock,need){var al=stock!==null?allocLine(l):null;return stock!==null&&(al&&al.state!=='untracked'?(al.state==='packed'||al.full||(al.state==='hold'&&al.alloc>=al.need)):stock>=need);}
 function allocHeldText(r){var o=(r&&r.heldBy)||[];return o.length?o.slice(0,2).join(', ')+(o.length>2?' and '+(o.length-2)+' more':''):'';}
+// [v23.199] What WOULD a request of mine get? For something that is not (or not yet) an order line of its own: a dealer PO still waiting for payment, or a sent PO seen from the dealer screen.
+// It queues by date (then order label) behind everything that is ahead of it: packed lines, units pending deduction, and the open orders dated before it; extraAhead is more demand that is
+// also ahead of it but not in the sales table yet (other dealer POs waiting to be sent). Returns what it would get from the shelf, what could be BUILT for it (capFn = how many can be built
+// in all, per the caller's own rule), what is still short, and whose units are in the way. null when the item has no stock figure (drop-ship).
+function allocWhatIf(pn,qty,date,key,extraAhead,capFn){
+  var A=stockAlloc(),k=(_canonItem(pn)||{}).pn||pn,a=findAsm(k),p=a?null:_findPart(k),raw=a?(Number(a.total_on_hand)||0):(p?(Number(p.total_unpckgd)||0):null);
+  if(raw===null)return null;
+  var info=A.bySku[k];
+  if(info&&info.raw!==raw){A=stockAlloc(true);info=A.bySku[k];}   // the shelf was counted, received or shipped since the claims were worked out
+  var oh=Math.max(0,raw),claims=(info&&info.claims)||[],d=String(date||'9999').slice(0,10),me={tier:1,date:d,order:String(key||''),id:''};
+  var used=0,shortAhead=0,heldBy=[];
+  claims.forEach(function(c){
+    if(_allocClaimSort(c,me)>=0)return;   // behind me (or me)
+    used+=c.alloc;if(c.rec&&c.tier===1)shortAhead+=c.rec.short||0;
+    if(c.alloc>0&&c.tier>=0&&c.order&&heldBy.indexOf(c.order)<0)heldBy.push(c.order);
+  });
+  var ex=extraAhead||{qty:0,labels:[]},left=Math.max(0,oh-used),afterPending=Math.max(0,left-(ex.qty||0)),pendingShort=Math.max(0,(ex.qty||0)-left);
+  if(left>0&&(ex.qty||0)>0)(ex.labels||[]).forEach(function(x){if(heldBy.indexOf(x)<0)heldBy.push(x);});
+  var q=Number(qty)||0,alloc=Math.min(afterPending,q),short=q-alloc,build=0;
+  if(short>0&&a){var cap=0;try{cap=capFn?(Number(capFn(a))||0):0;}catch(e){cap=0;}build=Math.min(short,Math.max(0,cap-shortAhead-pendingShort));}
+  return {alloc:alloc,need:q,short:short-build,build:build,stock:oh,heldBy:alloc<q?heldBy:[]};
+}
+window.allocWhatIf=allocWhatIf;
 function allocReservedTag(pn){
   try{var A=stockAlloc(),k=(_canonItem(pn)||{}).pn||pn,i=A.bySku[k];if(!i||!(i.reserved>0))return '';
     return ' <span class="t3xs" style="font-weight:600;color:var(--text3);white-space:nowrap" title="'+escHtml('Units set aside for open orders (packed orders first, then the oldest order first). Free to promise: '+i.free+'.')+'">&middot; '+i.reserved+' reserved</span>';}catch(e){return '';}
@@ -37328,19 +37351,45 @@ function dsTrackHtml(s,max){
   return shown+(s.tracking.length>(max||1)?' <span class="t3xs">+'+(s.tracking.length-(max||1))+' more</span>':'');
 }
 // What the stock is NOW (the snapshot taken when the dealer ordered goes stale): on hand, plus what can be built from raw goods (packaging never counts), the ERP's own rule.
-function dsLineNow(l){
+// [v23.199] The orders a SENT dealer PO became in the ERP (same match as dsShip), and the dealer POs still waiting to be sent that are AHEAD of this one for the same item:
+// they will become orders too, so they take their units first.
+function dsRowsOf(r){var nm=dsNormOrd(r&&r.shopify_order_name),id=String((r&&r.shopify_order_id)||'');if(!nm&&!id)return [];return (S.sales||[]).filter(function(s){return (id&&String(s.shopify_order_id||'')===id)||(nm&&dsNormOrd(s.order_number)===nm);});}
+function dsPendingAhead(r,canon,date,key){
+  var qty=0,labels=[];
+  (DS.reqs||[]).forEach(function(o){
+    if(o===r||o.archived_at||['new','attention','awaiting_payment','sending'].indexOf(o.status)<0)return;
+    var od=String(o.created_at||'9999').slice(0,10),ok='PO '+(o.po_number||o.id),mine=r.status!=='sent';
+    var ahead=mine?(String(o.created_at||'')<String(r.created_at||'')||(String(o.created_at||'')===String(r.created_at||'')&&String(o.id)<String(r.id))):(od<date||(od===date&&String(ok).localeCompare(String(key),undefined,{numeric:true})<0));
+    if(!ahead)return;
+    (o.lines||[]).forEach(function(l){var a=dsFind(l.sku);if(a&&a.pn===canon){qty+=Number(l.qty)||0;if(labels.indexOf(ok)<0)labels.push(ok);}});
+  });
+  return {qty:qty,labels:labels};
+}
+function dsLineNow(l,r){
   var a=dsFind(l.sku);if(!a)return null;
-  var q=Number(l.qty)||0,oh=Math.max(0,Number(a.total_on_hand)||0);if(oh>=q)return {short:0,build:0};
+  var q=Number(l.qty)||0;
+  // the units on the shelf are handed out once, oldest order first (stockAlloc): this line is covered only if they are ITS units
+  if(r&&q>0){
+    try{
+      var mine=(r.status==='sent'?dsRowsOf(r):[]).filter(function(s){return ((_canonItem(s.pn)||{}).pn||s.pn)===a.pn;}),date,key;
+      if(mine.length){var m0=mine.slice().sort(function(x,y){return String(x.sale_date||'9999').localeCompare(String(y.sale_date||'9999'));})[0];date=String(m0.sale_date||m0.created_at||r.created_at||'9999').slice(0,10);key=m0.order_number||'';}
+      else{date=String(r.created_at||'9999').slice(0,10);key='PO '+(r.po_number||r.id);}
+      var w=allocWhatIf(a.pn,q,date,key,dsPendingAhead(r,a.pn,date,key),function(x){var b=buildabilityForBackorder(x.pn);return (b&&b.hasBOM)?(isFinite(b.maxBuild)?b.maxBuild:1):0;});
+      if(w)return {short:w.short,build:w.build,heldBy:w.heldBy,stock:w.stock,alloc:w.alloc};
+    }catch(e){/* fall back to the plain check below */}
+  }
+  var oh=Math.max(0,Number(a.total_on_hand)||0);if(oh>=q)return {short:0,build:0};
   var cap=0;try{var b=buildabilityForBackorder(a.pn);cap=(b&&b.hasBOM)?(isFinite(b.maxBuild)?b.maxBuild:1):0;}catch(e){cap=0;}
   var need=q-oh;return {short:Math.max(0,need-cap),build:Math.min(need,cap)};
 }
+function dsHeldText(n){var o=(n&&n.heldBy)||[];return o.length?(n.stock+' on hand, reserved for older order'+(o.length>1?'s':'')+' '+o.slice(0,3).join(', ')+(o.length>3?' and '+(o.length-3)+' more':'')):'';}
 function dsStockNow(r,ship){
   var done=ship&&{packed:1,partial:1,shipped:1,delivered:1,cancelled:1}[ship.state];
   var old=r.status==='sent'&&!ship&&(Date.now()-new Date(r.created_at).getTime())>45*864e5;
   if(r.status==='rejected'||r.status==='cancelled'||done||old)return {t:'&mdash;',c:'var(--text3)'};
-  var sh=0,bd=0;(r.lines||[]).forEach(function(l){var n=dsLineNow(l);if(!n){var sc=(r.stock_check||[]).find(function(x){return x.sku===l.sku;})||{};sh+=sc.short||0;}else{sh+=n.short;bd+=n.build;}});
-  if(sh)return {t:sh+' short',c:'var(--red)'};
-  if(bd)return {t:'Build needed',c:'var(--orange)'};
+  var sh=0,bd=0,why='';(r.lines||[]).forEach(function(l){var n=dsLineNow(l,r);if(!n){var sc=(r.stock_check||[]).find(function(x){return x.sku===l.sku;})||{};sh+=sc.short||0;}else{sh+=n.short;bd+=n.build;if(!why&&(n.short||n.build))why=dsHeldText(n);}});
+  if(sh)return {t:sh+' short',c:'var(--red)',title:why};
+  if(bd)return {t:'Build needed',c:'var(--orange)',title:why};
   return {t:'In stock',c:'var(--green)'};
 }
 function dsLive(){return DS.reqs.filter(function(r){return !r.archived_at;});}
@@ -37513,8 +37562,8 @@ function dsShopifyLink(r){var st=(S.shopify&&S.shopify.store)||'';if(!st)return 
 function dsReview(r){
   var ship=dsShip(r),noStock=(r.status==='rejected'||r.status==='cancelled'||!!(ship&&{packed:1,partial:1,shipped:1,delivered:1,cancelled:1}[ship.state])),editable=(r.status==='new'||r.status==='attention'),ed=DS.edit||{},lines=r.lines||[],st=r.stock_check||[],floor=dsSettings().floor,d=(S.dealers||[]).find(function(x){return String(x.id)===String(r.dealer_id);})||{};
   var rowsH=lines.map(function(l){
-    var a=dsFind(l.sku),mg=a?dsMargin(l.unit,a):null,bad=(mg!==null&&mg<floor),sc=st.find(function(x){return x.sku===l.sku;})||{},nw=dsLineNow(l),shN=nw?nw.short:(sc.short||0),bdN=nw?nw.build:0;
-    return '<tr><td class="pn" style="white-space:nowrap">'+escHtml(l.sku)+'</td><td>'+escHtml(l.desc||'')+(l.special?' <span class="pill pill-orange">special</span>':'')+'</td><td>'+(editable?'<input type="number" class="form-input" style="width:76px" min="1" value="'+(ed[l.sku]||l.qty)+'" onchange="dsEditQty(this.dataset.s,this.value)" data-s="'+escHtml(l.sku)+'">':l.qty)+'</td><td><b>'+dsMoney(l.unit)+'</b></td><td class="t3s">'+dsMoney(l.std)+'</td><td style="font-weight:800;color:'+(bad?'var(--red)':'var(--green)')+'">'+(mg===null?'&mdash;':mg+'%')+'</td><td style="color:'+(noStock?'var(--text3)':shN?'var(--red)':bdN?'var(--orange)':'var(--green)')+';font-weight:700">'+(noStock?'&mdash;':shN?shN+' short':bdN?'build needed':'in stock')+'</td>'+(editable?'<td><button type="button" class="action-btn del" data-s="'+escHtml(l.sku)+'" onclick="dsDelLine(this.dataset.s)" aria-label="Remove line">&times;</button></td>':'')+'</tr>';
+    var a=dsFind(l.sku),mg=a?dsMargin(l.unit,a):null,bad=(mg!==null&&mg<floor),sc=st.find(function(x){return x.sku===l.sku;})||{},nw=dsLineNow(l,r),shN=nw?nw.short:(sc.short||0),bdN=nw?nw.build:0;
+    return '<tr><td class="pn" style="white-space:nowrap">'+escHtml(l.sku)+'</td><td>'+escHtml(l.desc||'')+(l.special?' <span class="pill pill-orange">special</span>':'')+'</td><td>'+(editable?'<input type="number" class="form-input" style="width:76px" min="1" value="'+(ed[l.sku]||l.qty)+'" onchange="dsEditQty(this.dataset.s,this.value)" data-s="'+escHtml(l.sku)+'">':l.qty)+'</td><td><b>'+dsMoney(l.unit)+'</b></td><td class="t3s">'+dsMoney(l.std)+'</td><td style="font-weight:800;color:'+(bad?'var(--red)':'var(--green)')+'">'+(mg===null?'&mdash;':mg+'%')+'</td><td style="color:'+(noStock?'var(--text3)':shN?'var(--red)':bdN?'var(--orange)':'var(--green)')+';font-weight:700"'+((!noStock&&nw&&(shN||bdN)&&dsHeldText(nw))?' title="'+escHtml(dsHeldText(nw))+'"':'')+'>'+(noStock?'&mdash;':shN?shN+' short':bdN?'build needed':'in stock')+'</td>'+(editable?'<td><button type="button" class="action-btn del" data-s="'+escHtml(l.sku)+'" onclick="dsDelLine(this.dataset.s)" aria-label="Remove line">&times;</button></td>':'')+'</tr>';
   }).join('');
   var sh=r.ship_to||{},tt=r.totals||{},link=dsShopifyLink(r);
   return '<div class="panel" style="padding:0;margin-bottom:12px;border-left:3px solid var(--teal);white-space:normal"><div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap"><div><b style="font-size:var(--t-lg,16px)">'+(r.po_number?'PO '+escHtml(r.po_number):'Order with no PO')+'</b> &middot; '+escHtml(r.dealer_name||'')+' '+dsStatusPillFor(r)+dsOfferChip(r)+dsStaffChip(r)+dsExpressChip(r)+'</div><div class="t3s">Submitted '+escHtml(new Date(r.created_at).toLocaleString())+'</div></div>'
@@ -37563,7 +37612,7 @@ function dsTableHtml(){
   if(!rows.length)return note+'<div class="panel section-empty">'+(DS.loading?'Loading&hellip;':(q?'No dealer orders match that search.':(DS.showRemoved?'Nothing has been removed.':(DS.filter&&DS.filter!=='all'&&DS.reqs.length?(DS.filter==='active'?'Nothing active right now. Shipped orders are under Shipped and All.':'Nothing here.'):'No dealer orders yet. They appear here when a dealer submits a PO from their shop.'))))+'</div>';
   return note+bulk+'<div class="panel" style="padding:0;overflow:hidden"><div class="tbl-wrap"><table class="ds-tight"><thead><tr><th style="width:30px"><input type="checkbox" aria-label="Select all" '+(allOn?'checked ':'')+'onchange="dsPickAll(this.checked)"></th>'+dsTh([['PO',132],['Dealer',190],['Submitted',122],['Units',62],['Total',84],['Payment',122],['Stock',104],['ShipStation',210],['Status']])+'<th style="width:36px"></th></tr></thead><tbody>'
     +rows.map(function(r){var ship=dsShip(r),sn=dsStockNow(r,ship),t=r.totals||{},on=String(DS.sel)===String(r.id),nl=(r.lines||[]).length;
-      return '<tr style="cursor:pointer'+(on?';background:var(--bg3)':'')+'" onclick="dsSelect(\''+escHtml(r.id)+'\')"><td onclick="dsStop(event)"><input type="checkbox" aria-label="Select this order" '+(DS.pick[String(r.id)]?'checked ':'')+'onchange="dsPick(\''+escHtml(r.id)+'\',this.checked)"></td><td><b>'+escHtml(r.po_number||'No PO')+'</b></td><td>'+escHtml(r.dealer_name||'')+'</td><td class="t3s">'+escHtml(new Date(r.created_at).toLocaleString([], {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}))+'</td><td title="'+nl+' line'+(nl===1?'':'s')+'">'+(t.units||0)+(nl>1?' <span class="t3xs">/ '+nl+' lines</span>':'')+'</td><td><b>'+dsMoney(t.total)+'</b></td><td class="t3s">'+escHtml(DS_PAYSHORT[r.payment_mode]||'Pays up front')+'</td><td style="color:'+sn.c+';font-weight:700;font-size:var(--t-sm)">'+sn.t+'</td><td>'+dsSsPill(r)+'</td><td style="max-width:none">'+dsStatusPillFor(r)+dsOfferChip(r)+dsStaffChip(r)+dsExpressChip(r)+(ship&&ship.tracking.length?'<span class="t3xs" style="margin-left:8px">'+dsTrackHtml(ship,1).replace(/<br>/g,' ')+'</span>':'')+'</td>'
+      return '<tr style="cursor:pointer'+(on?';background:var(--bg3)':'')+'" onclick="dsSelect(\''+escHtml(r.id)+'\')"><td onclick="dsStop(event)"><input type="checkbox" aria-label="Select this order" '+(DS.pick[String(r.id)]?'checked ':'')+'onchange="dsPick(\''+escHtml(r.id)+'\',this.checked)"></td><td><b>'+escHtml(r.po_number||'No PO')+'</b></td><td>'+escHtml(r.dealer_name||'')+'</td><td class="t3s">'+escHtml(new Date(r.created_at).toLocaleString([], {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}))+'</td><td title="'+nl+' line'+(nl===1?'':'s')+'">'+(t.units||0)+(nl>1?' <span class="t3xs">/ '+nl+' lines</span>':'')+'</td><td><b>'+dsMoney(t.total)+'</b></td><td class="t3s">'+escHtml(DS_PAYSHORT[r.payment_mode]||'Pays up front')+'</td><td style="color:'+sn.c+';font-weight:700;font-size:var(--t-sm)"'+(sn.title?' title="'+escHtml(sn.title)+'"':'')+'>'+sn.t+'</td><td>'+dsSsPill(r)+'</td><td style="max-width:none">'+dsStatusPillFor(r)+dsOfferChip(r)+dsStaffChip(r)+dsExpressChip(r)+(ship&&ship.tracking.length?'<span class="t3xs" style="margin-left:8px">'+dsTrackHtml(ship,1).replace(/<br>/g,' ')+'</span>':'')+'</td>'
         +'<td onclick="dsStop(event)">'+(DS.showRemoved?'<button type="button" class="action-btn" title="Restore" aria-label="Restore this order" onclick="dsRestore([\''+escHtml(r.id)+'\'])">&#8634;</button>':'<button type="button" class="action-btn del" title="Remove this order" aria-label="Remove this order" onclick="dsRemove([\''+escHtml(r.id)+'\'])">&times;</button>')+'</td></tr>'
         +(on?'<tr class="ds-open"><td colspan="'+colN+'" style="padding:10px 12px;background:var(--bg3);height:auto;max-width:none">'+dsReview(r)+'</td></tr>':'');}).join('')+'</tbody></table></div></div>';
 }
