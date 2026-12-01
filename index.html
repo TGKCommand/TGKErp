@@ -710,7 +710,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.200';
+const TGK_ERP_VERSION = 'v23.201';
 const TGK_ERP_BUILD_DATE = '2026-11-18';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -27068,32 +27068,64 @@ function kitCheck(c,items){
   if(any&&!all)return 'Fill in the cost share for every part, or leave them all blank for the automatic split.';
   return '';
 }
-// ---- receiving a kit line: one atomic save for the line and every part ----
+// ---- a kit line is checked in PART BY PART ----
+// What has arrived on a kit line is tracked per part, read from the stock history already tagged to the line (so nothing new is stored). A part can arrive in any shipment, in any amount:
+// the line is Partial until EVERY part has arrived (its kit count is the number of complete sets so far), "still due" is per part, and on order counts only what has not arrived.
+// A part that will never come can be closed short (the line's usual Closed Short status), which stops it counting as on order.
+function kitRcvOf(line,kit){
+  var c=S._kitRcv&&S._kitRcv[line.id],out={};
+  kit.items.forEach(function(i){out[i.pn]=c?Math.max(0,Number(c[i.pn])||0):(Number(line.qty_received)||0)*i.qty;});   // history not read yet, or an older receipt: what the kit count implies
+  return out;
+}
+function kitDue(line,kit){var o=Number(line.qty_ordered)||0,r=kitRcvOf(line,kit),out={};kit.items.forEach(function(i){out[i.pn]=Math.max(0,Math.round((o*i.qty-r[i.pn])*1000)/1000);});return out;}
+var _kitRcvWant={},_kitRcvTimer=null,_kitRcvTried={};
+function kitWantReceipts(id){if(!id||(S._kitRcv&&S._kitRcv[id])||_kitRcvTried[id])return;_kitRcvWant[id]=1;if(!_kitRcvTimer)_kitRcvTimer=setTimeout(kitFlushReceipts,0);}
+async function kitFlushReceipts(){var ids=Object.keys(_kitRcvWant);_kitRcvWant={};_kitRcvTimer=null;if(!ids.length)return;ids.forEach(function(i){_kitRcvTried[i]=1;});await kitLoadReceipts(ids);S._onOrderMap=null;try{render();}catch(e){}}
+async function kitLoadReceipts(ids,force){
+  ids=(ids||[]).filter(Boolean);S._kitRcv=S._kitRcv||{};
+  var need=force?ids:ids.filter(function(id){return !S._kitRcv[id];});if(!need.length)return;
+  try{
+    var r=await db.from('inv_corrections').select('pn,adjustment,reference_id').in('reference_id',need).eq('source','po_receipt').limit(5000);
+    if(!r||r.error)throw new Error((r&&r.error&&r.error.message)||'not readable');
+    var by={};need.forEach(function(id){by[String(id)]={};});
+    (r.data||[]).forEach(function(c){var m=by[String(c.reference_id)];if(!m)return;var k=kitCanon(c.pn);m[k]=(m[k]||0)+(Number(c.adjustment)||0);});
+    need.forEach(function(id){
+      var m=by[String(id)],has=Object.keys(m).some(function(k){return m[k]!==0;}),ln=null;
+      Object.keys(S.poLines||{}).some(function(po){ln=(S.poLines[po]||[]).find(function(l){return String(l.id)===String(id);});return !!ln;});
+      if(!has&&ln&&Number(ln.qty_received)>0)delete S._kitRcv[id];   // an older receipt with no history: the kit count says what arrived
+      else S._kitRcv[id]=m;
+    });
+  }catch(e){console.warn('[kits] stock history not readable, using the kit counts:',e&&e.message||e);}
+}
+// ---- receiving on a kit line: one atomic save for the line and every part ----
 async function kitReceiveLine(o){
   var kit=kitResolve(o.pn);
   if(!kit||!kit.items.length)throw new Error('Kit '+dispSku(o.pn)+' has no parts set up');
   if(kit.bad.length)throw new Error('Kit '+dispSku(o.pn)+' needs fixing (Purchasing > Kits): '+kit.bad[0]);
-  var qty=Number(o.qty)||0;if(!(qty>0))throw new Error('Enter a quantity');
-  var already=Number(o.qtyAlready)||0,ordered=Number(o.qtyOrdered)||0,newReceived=already+qty,remaining=Math.max(0,ordered-newReceived),surplus=Math.max(0,newReceived-ordered);
-  var po=S.purchases.find(function(x){return x.id===o.poId;}),poRef=po?(' ['+po.vendor+(po.order_date?' '+po.order_date:'')+']'):'';
   var line=(S.poLines[o.poId]||[]).find(function(l){return l.id===o.lineId;});
-  var counts={},short=[],moves=[],plan=[];
-  kit.items.forEach(function(i){
-    var exp=qty*i.qty,n=(o.counts&&o.counts[i.pn]!=null)?Number(o.counts[i.pn]):exp;if(!(n>=0))n=0;counts[i.pn]=n;
-    if(n<exp)short.push((Math.round((exp-n)*1000)/1000)+' x '+dispSku(i.pn));
-    if(n>0)plan.push({i:i,n:n,exp:exp});
-  });
-  if(!plan.length)throw new Error('Nothing to check in: every count is 0');
-  var base='PO Receipt'+poRef+lostRecvTag(o.poId)+' \u2014 in kit '+dispSku(o.pn)+(o.quick?' (bulk)':'')+(surplus>0?' (+'+surplus+' surplus)':'')+(remaining>0?' (partial \u2014 '+remaining+' outstanding)':'')+(o.note?' \u2014 '+o.note:'');
-  var why=function(p){return base+' \u2014 '+dispSku(p.i.pn)+' '+p.n+' of '+p.exp+(p.n<p.exp?' (SHORT '+(Math.round((p.exp-p.n)*1000)/1000)+')':'');};
-  var shortNote=short.length?('Short: '+short.join(', ')):'';
-  var lineUpd=remaining>0?{qty_received:newReceived,status:'Partial',notes:remaining+' still outstanding'+(shortNote?'; '+shortNote:''),updated_at:new Date().toISOString()}
-                         :{qty_received:newReceived,status:'Complete',updated_at:new Date().toISOString()};
-  if(remaining<=0&&shortNote)lineUpd.notes=shortNote;
-  var undoOps=[];if(line)undoOps.push({action:'update',table:'po_lines',data:{id:o.lineId},prev:Object.assign({},stripMeta(line))});
+  if(!line)throw new Error('That PO line was not found');
+  if(!o.rcvFresh)await kitLoadReceipts([o.lineId],true);   // what has arrived so far, read right now
+  var rnd=function(x){return Math.round(x*1000)/1000;};
+  var ordered=Number(line.qty_ordered)||0,already=(o.qtyAlready!=null)?(Number(o.qtyAlready)||0):(Number(line.qty_received)||0);
+  var rcv=kitRcvOf(line,kit),due=kitDue(line,kit),counts={};
+  if(o.counts){kit.items.forEach(function(i){var n=Number(o.counts[i.pn]);counts[i.pn]=(isFinite(n)&&n>0)?n:0;});}
+  else{var q=Number(o.qty)||0,remKits=Math.max(0,ordered-already);kit.items.forEach(function(i){counts[i.pn]=q>=remKits?due[i.pn]:Math.min(q*i.qty,due[i.pn]);});}   // no counts given (Receive All, quick, planning): what is still due, or that many sets
+  var plan=[];kit.items.forEach(function(i){var n=rnd(counts[i.pn]||0);if(n>0)plan.push({i:i,n:n});});
+  if(!plan.length&&!o.closeShort)throw new Error('Nothing to check in: every count is 0');
+  var newR={};kit.items.forEach(function(i){newR[i.pn]=rnd(rcv[i.pn]+(counts[i.pn]||0));});
+  var stillDue={},anyDue=false;kit.items.forEach(function(i){var d=Math.max(0,rnd(ordered*i.qty-newR[i.pn]));stillDue[i.pn]=d;if(d>0)anyDue=true;});
+  var kitsDone=Math.min.apply(null,kit.items.map(function(i){return Math.floor(newR[i.pn]/i.qty+1e-9);}));
+  var anyIn=kit.items.some(function(i){return newR[i.pn]>0;});
+  var dueTxt=kit.items.filter(function(i){return stillDue[i.pn]>0;}).map(function(i){return stillDue[i.pn]+' x '+dispSku(i.pn);}).join(', ');
+  var closed=!!o.closeShort&&anyDue,status=closed?'Closed Short':(!anyDue?'Complete':(anyIn?'Partial':'Pending'));
+  var po=S.purchases.find(function(x){return x.id===o.poId;}),poRef=po?(' ['+po.vendor+(po.order_date?' '+po.order_date:'')+']'):'';
+  var base='PO Receipt'+poRef+lostRecvTag(o.poId)+' \u2014 in kit '+dispSku(o.pn)+(o.quick?' (bulk)':'')+(o.note?' \u2014 '+o.note:'');
+  var why=function(p){return base+' \u2014 '+dispSku(p.i.pn)+' +'+p.n+' ('+newR[p.i.pn]+' of '+rnd(ordered*p.i.qty)+' now in)';};
+  var lineUpd={qty_received:kitsDone,status:status,updated_at:new Date().toISOString(),notes:closed?('Closed short: '+dueTxt+' not shipped'):(anyDue?('Still due: '+dueTxt):null)};
+  var undoOps=[];undoOps.push({action:'update',table:'po_lines',data:{id:o.lineId},prev:Object.assign({},stripMeta(line))});
   var fieldOf=function(kind){return kind==='assembly'?'total_on_hand':'total_unpckgd';},tableOf=function(kind){return kind==='assembly'?'assemblies':'parts';};
   var before=plan.map(function(p){return Object.assign({},p.i.kind==='part'?partByPn(p.i.pn):findAsm(p.i.pn));});
-  plan.forEach(function(p){moves.push({kind:p.i.kind,id:p.i.rec.id,delta:p.n,reason:why(p)});});
+  var moves=plan.map(function(p){return {kind:p.i.kind,id:p.i.rec.id,delta:p.n,reason:why(p)};});
   var ap=null;
   try{ap=await erpApply({guards:[{table:'po_lines',id:o.lineId,field:'qty_received',equals_num:already}],updates:[{table:'po_lines',id:o.lineId,set:lineUpd}],moves:moves,reason:base,source:'po_receipt',reference_id:o.lineId});}
   catch(e){throw new Error('Receipt NOT saved ('+e.message+') - nothing was changed');}
@@ -27102,7 +27134,7 @@ async function kitReceiveLine(o){
     toast('This line was just received by someone else - nothing was added. Reloading it.',8000);await loadPOLines(o.poId);render();return {ok:false};
   }
   if(ap&&ap.ok){
-    plan.forEach(function(p,n){var b=before[n];undoOps.push({action:'update',table:tableOf(p.i.kind),data:Object.assign({},b,(function(){var x={};x[fieldOf(p.i.kind)]=(Number(b[fieldOf(p.i.kind)])||0)+p.n;return x;})()),prev:Object.assign({},b)});});
+    plan.forEach(function(p,n){var b=before[n],x={};x[fieldOf(p.i.kind)]=(Number(b[fieldOf(p.i.kind)])||0)+p.n;undoOps.push({action:'update',table:tableOf(p.i.kind),data:Object.assign({},b,x),prev:Object.assign({},b)});});
   }else{
     // erp_apply is not installed: line first, then each part; if one part fails, put back everything done so far
     var lu=await db.from('po_lines').update(lineUpd).eq('id',o.lineId);
@@ -27119,62 +27151,81 @@ async function kitReceiveLine(o){
       }
     }catch(fe){
       for(var d=done.length-1;d>=0;d--){try{await adjustStock(done[d].p.i.kind,done[d].rec,-done[d].p.n,{reason:'Kit receipt rolled back (a later part failed)',source:'po_receipt',reference_id:o.lineId,skipSync:true});}catch(_r){}}
-      try{await db.from('po_lines').update(line?{qty_received:already,status:line.status||'Pending',notes:line.notes||null,updated_at:new Date().toISOString()}:{qty_received:already,updated_at:new Date().toISOString()}).eq('id',o.lineId);}catch(_r2){}
+      try{await db.from('po_lines').update({qty_received:Number(line.qty_received)||0,status:line.status||'Pending',notes:line.notes||null,updated_at:new Date().toISOString()}).eq('id',o.lineId);}catch(_r2){}
       throw new Error('Kit not received: '+(fe&&fe.message?fe.message:'a part could not be updated')+'. Nothing was kept.');
     }
   }
   if(S._rcvDraft)delete S._rcvDraft[o.lineId];
+  S._kitRcv=S._kitRcv||{};S._kitRcv[o.lineId]=newR;S._onOrderMap=null;
   // each part gets its own last and average cost from the kit price
-  var shares=kitShares(o.pn,kit),kitCost=Number(line&&line.unit_cost)||0;
-  if(kitCost>0)for(var q=0;q<plan.length;q++){var pp=plan[q];if(pp.i.kind!=='part')continue;try{await recordReceiptCost(pp.i.pn,pp.n,o.lineId,o.poId,kitCost*(shares[pp.i.pn]||0)/pp.i.qty);}catch(_ce){console.warn('[TGK] kit receipt cost:',_ce&&_ce.message);}}
-  if(S.poLines[o.poId])S.poLines[o.poId]=S.poLines[o.poId].map(function(l){return l.id===o.lineId?Object.assign({},l,{qty_received:newReceived,status:lineUpd.status,notes:lineUpd.notes!==undefined?lineUpd.notes:l.notes}):l;});
-  if(o.quick)return {ok:true,short:short};
+  var shares=kitShares(o.pn,kit),kitCost=Number(line.unit_cost)||0;
+  if(kitCost>0)for(var q2=0;q2<plan.length;q2++){var pp=plan[q2];if(pp.i.kind!=='part')continue;try{await recordReceiptCost(pp.i.pn,pp.n,o.lineId,o.poId,kitCost*(shares[pp.i.pn]||0)/pp.i.qty);}catch(_ce){console.warn('[TGK] kit receipt cost:',_ce&&_ce.message);}}
+  if(S.poLines[o.poId])S.poLines[o.poId]=S.poLines[o.poId].map(function(l){return l.id===o.lineId?Object.assign({},l,{qty_received:kitsDone,status:status,notes:lineUpd.notes}):l;});
+  var gotTxt=plan.map(function(p){return p.n+' x '+dispSku(p.i.pn);}).join(', ');
+  if(o.quick)return {ok:true,stillDue:stillDue};
   await loadPOLines(o.poId);
   var lines=S.poLines[o.poId]||[],poBefore=S.purchases.find(function(x){return x.id===o.poId;});
   if(lines.every(poLineDone)){
     if(poBefore)undoOps.push({action:'update',table:'purchases',data:{id:o.poId},prev:Object.assign({},stripMeta(poBefore))});
     var st=poDoneStatus(poBefore);
     await db.from('purchases').update({status:st,updated_at:new Date().toISOString()}).eq('id',o.poId);
-    S.purchases=S.purchases.map(function(x){return x.id===o.poId?Object.assign({},x,{status:st}):x;});S._onOrderMap=null;
+    S.purchases=S.purchases.map(function(x){return x.id===o.poId?Object.assign({},x,{status:st}):x;});
   }
   S._onOrderMap=null;
-  pushUndoMulti('Receive '+qty+' x kit '+o.pn+' on PO',undoOps);
-  logAction('PO received: '+qty+' x kit '+o.pn+' ('+plan.map(function(p){return p.n+' x '+p.i.pn;}).join(', ')+')','purchases',o.pn,null,{qty:qty,poId:o.poId,counts:counts}).catch(function(){});
+  pushUndoMulti('Check in kit '+o.pn+' on PO',undoOps);
+  logAction('PO received (kit '+o.pn+'): '+gotTxt,'purchases',o.pn,null,{poId:o.poId,counts:counts,stillDue:stillDue}).catch(function(){});
   updateBadge();render();
-  toast('Received '+qty+' x kit '+dispSku(o.pn)+' \u2192 '+plan.map(function(p){return p.n+' x '+dispSku(p.i.pn);}).join(', ')+(remaining>0?' \u2014 '+remaining+' kit'+(remaining===1?'':'s')+' still outstanding':'')+(short.length?'  \u26a0 SHORT: '+short.join(', '):''),short.length?9000:5000);
-  return {ok:true,short:short};
+  toast('Checked in kit '+dispSku(o.pn)+': '+(gotTxt||'nothing')+(closed?' \u2014 closed short: '+dueTxt+' not coming':(anyDue?' \u2014 still due: '+dueTxt:' \u2014 every part has arrived')),anyDue?8000:5000);
+  return {ok:true,stillDue:stillDue};
 }
-// the count sheet that opens when a kit line is checked in
-function kitReceiveClose(){var o=document.getElementById('kitrcv-ov');if(o)o.remove();S._kitRcv=null;}
-function openKitReceive(lineId,poId,pn,qtyOrdered,qtyAlready,qty,note){
-  var kit=kitResolve(pn);
-  if(!kit||!kit.items.length||kit.bad.length){toast('Kit '+dispSku(pn)+' needs fixing first (Purchasing > Kits): '+((kit&&kit.bad[0])||'it has no parts'),9000);return;}
-  S._kitRcv={lineId:lineId,poId:poId,pn:pn,qtyOrdered:qtyOrdered,qtyAlready:qtyAlready,qty:Number(qty)};
-  kitReceiveClose();S._kitRcv={lineId:lineId,poId:poId,pn:pn,qtyOrdered:qtyOrdered,qtyAlready:qtyAlready,qty:Number(qty)};
+// the count sheet that opens when a kit line is checked in: one row per part
+function kitReceiveClose(){var o=document.getElementById('kitrcv-ov');if(o)o.remove();S._kitSheet=null;}
+function kitReceiveRecalc(){
+  var K=S._kitSheet;if(!K)return;var kit=kitResolve(K.pn);if(!kit)return;
+  var out=[],over=[],close=!!(document.getElementById('kr-close')||{}).checked;
+  kit.items.forEach(function(i,n){var el=document.getElementById('kr-'+n);if(!el)return;var v=parseFloat(el.value),due=parseFloat(el.getAttribute('data-due'))||0;v=(isFinite(v)&&v>0)?v:0;
+    var after=Math.max(0,Math.round((due-v)*1000)/1000);if(after>0)out.push(after+' x '+dispSku(i.pn));if(v>due+1e-9)over.push(Math.round((v-due)*1000)/1000+' x '+dispSku(i.pn));});
+  var s=document.getElementById('kr-sum');if(!s)return;
+  s.innerHTML=(out.length?(close?'Closing short: <b>'+escHtml(out.join(', '))+'</b> will not be waited for.':'Still due after this: <b>'+escHtml(out.join(', '))+'</b>'):'<b>This completes the line.</b>')+(over.length?' <span style="color:var(--orange)">More than ordered (kept as surplus): '+escHtml(over.join(', '))+'.</span>':'');
+}
+async function openKitReceive(lineId,poId,note){
+  var line=(S.poLines[poId]||[]).find(function(l){return l.id===lineId;});if(!line){toast('That PO line was not found');return;}
+  var kit=kitResolve(line.pn);
+  if(!kit||!kit.items.length||kit.bad.length){toast('Kit '+dispSku(line.pn)+' needs fixing first (Purchasing > Kits): '+((kit&&kit.bad[0])||'it has no parts'),9000);return;}
+  try{var fr=await db.from('po_lines').select('qty_received,qty_ordered').eq('id',lineId).maybeSingle();if(fr&&!fr.error&&fr.data)line=Object.assign({},line,{qty_received:Number(fr.data.qty_received)||0,qty_ordered:Number(fr.data.qty_ordered)||line.qty_ordered});}catch(_e){}
+  await kitLoadReceipts([lineId],true);
+  var rcv=kitRcvOf(line,kit),due=kitDue(line,kit),ord=Number(line.qty_ordered)||0,rnd=function(x){return Math.round(x*1000)/1000;};
+  kitReceiveClose();
+  S._kitSheet={lineId:lineId,poId:poId,pn:line.pn,snap:JSON.stringify(kit.items.map(function(i){return [i.pn,rcv[i.pn]];})),qtyAlready:Number(line.qty_received)||0};
   var ov=document.createElement('div');ov.id='kitrcv-ov';ov.className='ov';ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:9100;display:flex;align-items:flex-start;justify-content:center;padding:24px 12px;overflow:auto';
   ov.onclick=function(e){if(e.target===ov)kitReceiveClose();};
-  var rows=kit.items.map(function(i,n){var exp=Number(qty)*i.qty;
+  var rows=kit.items.map(function(i,n){
     return '<tr><td style="padding:6px 10px;font-family:var(--mono);font-weight:700;white-space:nowrap">'+escHtml(dispSku(i.pn))+'</td><td style="padding:6px 10px">'+escHtml(i.rec.description||'')+'</td>'
-      +'<td style="padding:6px 10px;text-align:right">'+(Math.round(exp*1000)/1000)+'</td>'
-      +'<td style="padding:6px 10px"><input type="number" class="form-input" id="kr-'+n+'" min="0" step="any" style="width:90px" value="'+(Math.round(exp*1000)/1000)+'"></td></tr>';}).join('');
-  ov.innerHTML='<div style="background:var(--bg2);border:1px solid var(--border);border-radius:var(--r);width:min(760px,100%);box-shadow:0 12px 40px rgba(0,0,0,.4)">'
-    +'<div style="padding:14px 18px;border-bottom:1px solid var(--border)"><b style="font-size:var(--t-lg)">Check in kit '+escHtml(dispSku(pn))+'</b><div class="t3s" style="margin-top:2px">'+escHtml(String(qty))+' kit'+(Number(qty)===1?'':'s')+' arrived. Count what is in the box: each part is added to stock on its own.</div></div>'
-    +'<table style="width:100%;border-collapse:collapse;font-size:var(--t-sm)"><thead><tr><th style="padding:6px 10px;text-align:left">Part</th><th style="padding:6px 10px;text-align:left">Description</th><th style="padding:6px 10px;text-align:right">Expected</th><th style="padding:6px 10px;text-align:left">Counted</th></tr></thead><tbody>'+rows+'</tbody></table>'
-    +'<div style="padding:10px 18px"><input type="text" class="form-input" id="kr-note" placeholder="Note (optional)" style="width:100%" value="'+escHtml(note||'')+'"><div class="t3s" style="margin-top:6px">If something came short, enter what you actually counted: the shortfall is written on the stock movement so you can claim it from the vendor.</div></div>'
+      +'<td style="padding:6px 10px;text-align:right">'+rnd(ord*i.qty)+'</td><td style="padding:6px 10px;text-align:right">'+rnd(rcv[i.pn])+'</td>'
+      +'<td style="padding:6px 10px;text-align:right;'+(due[i.pn]>0?'font-weight:700':'color:var(--text3)')+'">'+due[i.pn]+'</td>'
+      +'<td style="padding:6px 10px"><input type="number" class="form-input" id="kr-'+n+'" min="0" step="any" style="width:90px" data-due="'+due[i.pn]+'" value="'+due[i.pn]+'" oninput="kitReceiveRecalc()"></td></tr>';}).join('');
+  ov.innerHTML='<div style="background:var(--bg2);border:1px solid var(--border);border-radius:var(--r);width:min(860px,100%);box-shadow:0 12px 40px rgba(0,0,0,.4)">'
+    +'<div style="padding:14px 18px;border-bottom:1px solid var(--border)"><b style="font-size:var(--t-lg)">Check in kit '+escHtml(dispSku(line.pn))+'</b><div class="t3s" style="margin-top:2px">'+rnd(ord)+' kit'+(ord===1?'':'s')+' ordered. Enter what is in the box, part by part: any part can be 0. Whatever you do not count stays due, and can be checked in on its own when it arrives.</div></div>'
+    +'<table style="width:100%;border-collapse:collapse;font-size:var(--t-sm)"><thead><tr><th style="padding:6px 10px;text-align:left">Part</th><th style="padding:6px 10px;text-align:left">Description</th><th style="padding:6px 10px;text-align:right">Ordered</th><th style="padding:6px 10px;text-align:right">Received</th><th style="padding:6px 10px;text-align:right">Still due</th><th style="padding:6px 10px;text-align:left">Receiving now</th></tr></thead><tbody>'+rows+'</tbody></table>'
+    +'<div style="padding:10px 18px"><div id="kr-sum" style="font-size:var(--t-sm);margin-bottom:8px"></div><input type="text" class="form-input" id="kr-note" placeholder="Note (optional)" style="width:100%" value="'+escHtml(note||'')+'">'
+    +'<label style="display:flex;align-items:center;gap:6px;margin-top:8px;font-size:var(--t-sm)"><input type="checkbox" id="kr-close" onchange="kitReceiveRecalc()"> Nothing more is coming for what is still due: close this line short</label></div>'
     +'<div style="padding:12px 18px;border-top:1px solid var(--border);display:flex;gap:8px;justify-content:flex-end"><button class="btn" onclick="kitReceiveClose()">Cancel</button><button class="btn btn-teal" id="kr-go" onclick="kitReceiveSubmit()">Check in</button></div></div>';
-  document.body.appendChild(ov);
+  document.body.appendChild(ov);kitReceiveRecalc();
 }
 async function kitReceiveSubmit(){
-  var K=S._kitRcv;if(!K)return;
+  var K=S._kitSheet;if(!K)return;
   if(S._rcvInFlight){toast('A receipt is already being saved - please wait');return;}
   var kit=kitResolve(K.pn);if(!kit)return;
-  var counts={};kit.items.forEach(function(i,n){var el=document.getElementById('kr-'+n),v=el?parseFloat(el.value):NaN;counts[i.pn]=(isFinite(v)&&v>=0)?v:0;});
-  if(!kit.items.some(function(i){return counts[i.pn]>0;})){toast('Enter at least one count');return;}
-  var note=((document.getElementById('kr-note')||{}).value||'').trim();
+  var counts={};kit.items.forEach(function(i,n){var el=document.getElementById('kr-'+n),v=el?parseFloat(el.value):NaN;counts[i.pn]=(isFinite(v)&&v>0)?v:0;});
+  var close=!!(document.getElementById('kr-close')||{}).checked,note=((document.getElementById('kr-note')||{}).value||'').trim();
+  if(!close&&!kit.items.some(function(i){return counts[i.pn]>0;})){toast('Enter at least one count');return;}
   S._rcvInFlight=true;
   try{
-    try{var fr=await db.from('po_lines').select('qty_received,qty_ordered').eq('id',K.lineId).maybeSingle();if(!fr.error&&fr.data){K.qtyAlready=Number(fr.data.qty_received)||0;K.qtyOrdered=Number(fr.data.qty_ordered)||K.qtyOrdered;}}catch(_e){}
-    var r=await kitReceiveLine({lineId:K.lineId,poId:K.poId,pn:K.pn,qtyOrdered:K.qtyOrdered,qtyAlready:K.qtyAlready,qty:K.qty,counts:counts,note:note,quick:false});
+    // someone else may have checked parts in since this sheet was opened: look again before saving
+    await kitLoadReceipts([K.lineId],true);
+    var line=(S.poLines[K.poId]||[]).find(function(l){return l.id===K.lineId;}),r0=kitRcvOf(line,kit),now=JSON.stringify(kit.items.map(function(i){return [i.pn,r0[i.pn]];}));
+    if(now!==K.snap){S._rcvInFlight=false;toast('This line changed while the sheet was open (someone else checked parts in). It has been reloaded: please check the counts again.',9000);await openKitReceive(K.lineId,K.poId,note);return;}
+    var r=await kitReceiveLine({lineId:K.lineId,poId:K.poId,pn:K.pn,counts:counts,note:note,closeShort:close,quick:false,rcvFresh:true,qtyAlready:K.qtyAlready});
     if(!r||r.ok!==false)kitReceiveClose();
   }catch(e){toast(String(e&&e.message||e),9000);}
   finally{S._rcvInFlight=false;}
@@ -27202,6 +27253,7 @@ async function kitReverseStock(line,undoOps){
     for(var d=did.length-1;d>=0;d--){try{await adjustStock(did[d].kind,did[d].rec,did[d].n,{reason:'Reversal rolled back',source:'po_receipt',reference_id:line.id,skipSync:true});}catch(_r){}}
     return {ok:false,msg:(e&&e.message)||'a part could not be updated'};
   }
+  S._kitRcv=S._kitRcv||{};S._kitRcv[line.id]={};S._onOrderMap=null;
   return {ok:true};
 }
 // ---- small display helpers ----
@@ -27213,7 +27265,16 @@ function kitTag(pn){
   }catch(e){}
   return '';
 }
-function kitLineNote(pn){if(!kitDef(pn))return '';return '<div class="t3xs" style="color:var(--teal);margin-top:2px" title="Checking this line in adds each part to stock">Kit: arrives as '+escHtml(kitDescribe(pn))+'</div>';}
+function kitLineNote(pn,line){
+  var kit=kitResolve(pn);if(!kit)return '';
+  var base='Kit: arrives as '+escHtml(kitDescribe(pn));
+  if(line&&((S._kitRcv&&S._kitRcv[line.id]&&Object.keys(S._kitRcv[line.id]).length)||Number(line.qty_received)>0)){
+    var rcv=kitRcvOf(line,kit),o=Number(line.qty_ordered)||0,closed=poLineClosed(line),rnd=function(x){return Math.round(x*1000)/1000;};
+    var parts=kit.items.map(function(i){var need=rnd(o*i.qty),got=rnd(rcv[i.pn]),short=got<need-1e-9;return '<span style="'+((short&&!closed)?'color:var(--orange);font-weight:700':'')+'">'+escHtml(dispSku(i.pn))+' '+got+'/'+need+'</span>';}).join(' &middot; ');
+    return '<div class="t3xs" style="margin-top:2px;color:var(--teal)">'+base+'</div><div class="t3xs" style="margin-top:1px">Received: '+parts+(closed?' <span class="t3xs">(closed short)</span>':'')+'</div>';
+  }
+  return '<div class="t3xs" style="color:var(--teal);margin-top:2px" title="Checking this line in adds each part to stock, part by part">'+base+'</div>';
+}
 function kitPartBlockHtml(pn){
   var def=kitDef(pn),inK=kitsContaining(pn).filter(function(x){return kitDef(x);}),h;
   if(def)h='<b>Arrives as a kit:</b> '+escHtml(kitDescribe(pn))+' <button type="button" class="btn btn-sm" data-pn="'+escHtml(pn)+'" onclick="closeModal();openKitEditor(this.dataset.pn)">Edit kit</button>';
@@ -27315,7 +27376,7 @@ function buildOnOrderMap(){
     const _isDraft=po.status==='Draft';
     const _add=function(k,q){m[k]=(m[k]||0)+q;if(_isDraft&&q>0)dm[k]=(dm[k]||0)+q;};
     if(lines.length){
-      lines.forEach(l=>{if(!l.pn)return;const _rem=poLineRem(l),_kit=kitResolve(l.pn);if(_kit&&_kit.items.length)_kit.items.forEach(i=>_add(i.pn,_rem*i.qty));else _add(_k(l.pn),_rem);});   // [v23.200] a kit on order is each of its parts on order
+      lines.forEach(l=>{if(!l.pn)return;const _kit=kitResolve(l.pn);if(_kit&&_kit.items.length){if(poLineClosed(l))return;kitWantReceipts(l.id);const _due=kitDue(l,_kit);_kit.items.forEach(i=>_add(i.pn,_due[i.pn]||0));}else _add(_k(l.pn),poLineRem(l));});   // [v23.201] a kit on order is each of its parts on order, minus what has already arrived part by part
     }else if(po.pn){
       {const _rem0=Math.max(0,(po.qty||0)-(po.qty_received||0)),_kit0=kitResolve(po.pn);if(_kit0&&_kit0.items.length)_kit0.items.forEach(i=>_add(i.pn,_rem0*i.qty));else _add(_k(po.pn),_rem0);}
     }
@@ -29441,7 +29502,7 @@ function renderPODetail(po) {
     return `<div class="check-row" style="background:${done?'rgba(13,148,136,.04)':'var(--bg2)'};border:1px solid var(--border);border-radius:var(--r-md);margin-bottom:8px;flex-wrap:wrap;gap:10px">
       <div style="display:flex;flex-direction:column;min-width:120px">
         <span class="pn" style="color:var(--teal)">${(function(){const _li=partByPn(line.pn)||asmByPn(line.pn);return _li?dispPn(_li):line.pn;})()}</span>
-        <span title="${escHtml(line.description||'')}" style="font-size:var(--t-xs);color:var(--text3);max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${line.description||''}</span>${kitLineNote(line.pn)}
+        <span title="${escHtml(line.description||'')}" style="font-size:var(--t-xs);color:var(--text3);max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${line.description||''}</span>${kitLineNote(line.pn,line)}
         ${(function(){
           var older=((S._fifoMap||{})[line.pn])||[];
           if(!older.length)return '';
@@ -29484,16 +29545,17 @@ async function checkInLine(lineId, poId, pn, qtyOrdered, qtyAlreadyReceived, opt
   }finally{S._rcvInFlight=false;}
 }
 async function _checkInLineImpl(lineId, poId, pn, qtyOrdered, qtyAlreadyReceived, opts) {
+  // [v23.201] a kit line is checked in part by part: the sheet opens straight away (no quantity needed first); from the planning view the typed number of sets is taken
+  if(kitDef(pn)){
+    const _ki=document.getElementById('checkin-'+lineId),_kn=document.getElementById('checkin-note-'+lineId),_knote=_kn?_kn.value.trim():'';
+    if(opts&&opts.noPrompt){try{await kitReceiveLine({lineId:lineId,poId:poId,pn:pn,qty:_ki?(parseFloat(_ki.value)||0):0,counts:null,note:_knote,quick:false});}catch(_ke){toast(String(_ke&&_ke.message||_ke),9000);}return;}
+    await openKitReceive(lineId,poId,_knote);return;
+  }
   const inp = document.getElementById('checkin-'+lineId);
   const noteInp = document.getElementById('checkin-note-'+lineId);
   const qty = parseFloat(inp.value)||0;
   if(qty<=0){toast('Enter a quantity');return;}
   const note = noteInp?noteInp.value.trim():'';
-  // [v23.200] a kit line: count each part in the box (or, from the planning view, take the expected counts)
-  if(kitDef(pn)){
-    if(opts&&opts.noPrompt){try{await kitReceiveLine({lineId:lineId,poId:poId,pn:pn,qtyOrdered:qtyOrdered,qtyAlready:qtyAlreadyReceived,qty:qty,counts:null,note:note,quick:false});}catch(_ke){toast(String(_ke&&_ke.message||_ke),9000);}return;}
-    openKitReceive(lineId,poId,pn,qtyOrdered,qtyAlreadyReceived,qty,note);return;
-  }
   const newReceived = qtyAlreadyReceived + qty;
   const remaining = Math.max(0, qtyOrdered - newReceived);
   const surplus = Math.max(0, newReceived - qtyOrdered);
