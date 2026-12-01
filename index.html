@@ -710,7 +710,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.196';
+const TGK_ERP_VERSION = 'v23.198';
 const TGK_ERP_BUILD_DATE = '2026-11-18';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -3151,13 +3151,13 @@ function syncShopifyTemplate(pn,newOh){
     });}).catch(function(){_productFallback();});
 }
 
-function dispOH(val,bo){
+function dispOH(val,bo,pn){
   const v=Math.round(val||0);
   // Stock no longer goes negative, so the backorder figure is passed in. Legacy negative
   // values still render the same way for any row that predates the migration.
   const b=Math.round(Math.max(Number(bo)||0, v<0?-v:0));
   const base=String(Math.max(0,v));
-  if(!b)return base;
+  if(!b)return base+(pn?allocReservedTag(pn):'');
   return base+' <span class="pill pill-red" style="font-size:var(--t-xs);padding:1px 5px;vertical-align:middle">'+b+' BO</span>';
 }
 
@@ -3828,7 +3828,7 @@ function d2Kpis(c){
   +'<div class="kpi kpi-yellow" style="cursor:pointer" onclick="nav(\'sales\')" title="Average days from order to shipment, last 30 days"><div class="kpi-label">Avg Time to Ship</div><div class="kpi-value">'+(c.avgShipDays!==null&&c.avgShipDays!==undefined?c.avgShipDays.toFixed(1)+'d':'&mdash;')+'</div><div class="kpi-sub">Last 30 days'+(c.shipped30?' &middot; '+c.shipped30+' shipped':'')+'</div></div></div>';
 }
 function _d2Line(s,packed){
- var asm=findAsm(s.pn),prt=asm?null:partByPn(s.pn),stock=asm?(asm.total_on_hand||0):(prt?(prt.total_unpckgd||0):null),q=s.qty||1,can=stock!==null&&stock>=q,age=d2Age(s.sale_date);
+ var asm=findAsm(s.pn),prt=asm?null:partByPn(s.pn),stock=asm?(asm.total_on_hand||0):(prt?(prt.total_unpckgd||0):null),q=s.qty||1,can=allocCan(s,stock,q),age=d2Age(s.sale_date);
  return '<div class="dsh-od"><b>'+escHtml(s.order_number||'')+'</b><span class="c">'+escHtml(s.customer_name||'')+(s.customer_name?' &middot; ':'')+escHtml(dispSku(s.pn)||'')+' &times;'+q+(stock!==null&&!packed?' &middot; stock '+stock:'')+'</span>'
   +(age?'<span class="dsh-age'+(age.old?' old':'')+'">'+age.txt+'</span>':'')
   +(packed?'<button class="btn btn-primary btn-sm" onclick="openShipModal(\''+s.id+'\',\''+s.pn+'\','+q+')">Ship</button>'
@@ -3839,20 +3839,18 @@ function _d2Line(s,packed){
 // The queue, one entry per ORDER (the box you pack). Stock is handed out oldest order first, so two orders can never be promised the same unit:
 // full = every item is in stock and is reserved for it; fit = items that would still fit; unknown = a SKU the ERP cannot find.
 function dashQueueOrders(openLines,packedLines){
- var by={},list=[],rem={};
+ var by={},list=[];
  (openLines||[]).forEach(function(s){var k=String(s.order_number||('line '+s.id)),o=by[k];if(!o){o=by[k]={no:s.order_number||'',customer:'',date:'9999',lines:[]};list.push(o);}o.lines.push(s);if(!o.customer&&s.customer_name)o.customer=s.customer_name;var d=String(s.sale_date||'9999').slice(0,10);if(d<o.date)o.date=d;});
  list.sort(function(a,b){return a.date.localeCompare(b.date)||String(a.no).localeCompare(String(b.no),undefined,{numeric:true});});
  var stockOf=function(pn){var a=findAsm(pn),p=a?null:partByPn(pn);return a?(a.total_on_hand||0):(p?(p.total_unpckgd||0):null);};
- var avail=function(pn){if(!(pn in rem))rem[pn]=stockOf(pn);return rem[pn];};
+ // [v23.197] the units come from the shared reservation (stockAlloc): packed orders hold theirs first, then the oldest order gets its units. A line fits only if they are ITS units.
  list.forEach(function(o){
   o.lines.sort(function(x,y){return (Number(x.id)||0)-(Number(y.id)||0);});
   o.units=o.lines.reduce(function(n,l){return n+(l.qty||1);},0);
-  var need={};o.lines.forEach(function(l){need[l.pn]=(need[l.pn]||0)+(l.qty||1);});
-  o.unknown=o.lines.some(function(l){return avail(l.pn)===null;});
-  o.full=Object.keys(need).every(function(pn){var a=avail(pn);return a!==null&&a>=need[pn];});
-  if(o.full)Object.keys(need).forEach(function(pn){rem[pn]-=need[pn];});
-  var used={};o.fit=0;
-  o.lines.forEach(function(l){var a=avail(l.pn),q=l.qty||1,u=used[l.pn]||0;l.stock=stockOf(l.pn);l.fit=a!==null&&(o.full||a-u>=q);if(l.fit){used[l.pn]=u+q;o.fit++;}});
+  o.unknown=o.lines.some(function(l){return stockOf(l.pn)===null;});
+  o.fit=0;
+  o.lines.forEach(function(l){var st=stockOf(l.pn);l.stock=st;l.fit=st!==null&&allocCan(l,st,l.qty||1);if(l.fit)o.fit++;});
+  o.full=!o.unknown&&o.lines.length>0&&o.fit===o.lines.length;
   o.short=o.lines.length-o.fit;
  });
  return {packed:packedLines||[],orders:list};
@@ -3932,8 +3930,9 @@ function dash2Html(c){
 function _openQueueLines(){return S.sales.filter(function(s){return !isInternal(s.order_number)&&(!s.fulfillment_status||s.fulfillment_status==='Open')&&(!s.sale_date||s.sale_date>=daysAgo(60));});}
 // ---- Pack: one order, or every order whose items are ALL in stock (oldest first, stock never promised twice)
 function _qPickOrder(no){
- var lines=_openQueueLines().filter(function(s){return String(s.order_number||'')===String(no);}).sort(function(x,y){return (Number(x.id)||0)-(Number(y.id)||0);}),left={},pick=[];
- lines.forEach(function(l){var pn=l.pn,a=findAsm(pn),p=a?null:partByPn(pn),st=a?(a.total_on_hand||0):(p?(p.total_unpckgd||0):null),q=l.qty||1;if(!(pn in left))left[pn]=st;if(left[pn]!==null&&left[pn]>=q){left[pn]-=q;pick.push(l);}});
+ var lines=_openQueueLines().filter(function(s){return String(s.order_number||'')===String(no);}).sort(function(x,y){return (Number(x.id)||0)-(Number(y.id)||0);}),pick=[];
+ // [v23.197] only the lines whose units are THIS order's (the oldest order gets them first)
+ lines.forEach(function(l){var pn=l.pn,a=findAsm(pn),p=a?null:partByPn(pn),st=a?(a.total_on_hand||0):(p?(p.total_unpckgd||0):null);if(st!==null&&allocCan(l,st,l.qty||1))pick.push(l);});
  return {lines:lines,pick:pick,units:pick.reduce(function(n,l){return n+(l.qty||1);},0),pns:Array.from(new Set(pick.map(function(l){return l.pn;})))};
 }
 async function qPackOrder(no){
@@ -4451,7 +4450,7 @@ function renderAssemblies(){
     <td class="main-col" style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(a.description||'')}</td>
     <td style="padding:4px 6px"><span class="bomtag ${catBomClass(a.category||'')}">${escHtml(a.category||'—')}</span></td>
     <td class="money-retail">${fc(a.msrp||0)}</td>
-    <td class="money" style="color:${(a.total_on_hand||0)<=0?'var(--red)':(a.total_on_hand||0)<3?'var(--yellow)':'var(--text)'};font-weight:700">${dispOH(a.total_on_hand,a.backorder_qty)}</td>
+    <td class="money" style="color:${(a.total_on_hand||0)<=0?'var(--red)':(a.total_on_hand||0)<3?'var(--yellow)':'var(--text)'};font-weight:700">${dispOH(a.total_on_hand,a.backorder_qty,a.pn)}</td>
     <td style="font-size:var(--t-sm);font-family:var(--mono);color:var(--text3);text-align:center">${escHtml(a.location||'—')}</td>
     <td class="money-neutral" title="auto from sales">${asmAvgWk(a)>0?asmAvgWk(a).toFixed(2)+'/wk':'-'}</td>
     <td>${statusPill(liveStatus(a))}</td>
@@ -6278,7 +6277,8 @@ function renderSales(){
       const a=asmByPn.get(l.pn);
       const p=a?null:partByPn.get(l.pn);
       const st=a?(a.total_on_hand||0):p?(p.total_unpckgd||0):null;
-      if(st===null||st>=(l.qty||1))ready++;else blocked++;
+      // [v23.197] ready means the units are THIS order's (stockAlloc), not just that the shelf holds that many
+      if(st===null||allocCan(l,st,(l.qty||1)))ready++;else blocked++;
     });
     return blocked===0?{level:'ready',ready,blocked,total:pend.length}
       :ready===0?{level:'blocked',ready,blocked,total:pend.length}
@@ -6463,7 +6463,8 @@ function renderSales(){
     const asm=asmByPn.get(s.pn);
     const prt=asm?null:(partByPn.get(s.pn)||null);
     const stock=asm?(asm.total_on_hand||0):prt?(prt.total_unpckgd||0):null;
-    const canFill=stock!==null&&stock>=(s.qty||1);
+    const _alSt=(!s._grouped&&stock!==null)?allocLine(s):null;   // [v23.197] the units are handed out oldest order first
+    const canFill=stock!==null&&(_alSt&&_alSt.state!=='untracked'?(_alSt.state==='packed'||_alSt.full||(_alSt.state==='hold'&&_alSt.alloc>=_alSt.need)):stock>=(s.qty||1));
     // [BUILDABLE] List-view badge for single-SKU orders sitting at insufficient/zero stock - reuses the
     // shared-pool buildability() engine (same one the Production Queue uses) so it never disagrees with it.
     // Grouped multi-line orders skip this (perf: would mean a full BOM walk per line, per visible row).
@@ -6516,7 +6517,7 @@ function renderSales(){
     <td style="white-space:nowrap">${fsPill(s.fulfillment_status||'Open')}${_salesPartRefundTag(s)}${s.shopify_fulfilled?` <span title="Fulfilled directly through Shopify, not tracked via ShipStation" style="font-size:var(--t-xs);color:var(--teal);font-weight:700">(Shopify)</span>`:''}${s._grouped&&['Shipped','Delivered'].includes(s.fulfillment_status||'')&&!hasBoxLog(s.order_number||s.id)?'<span title="Shipping box not yet logged" style="font-size:var(--t-xs);margin-left:4px;cursor:pointer;opacity:.7" onclick="event.stopPropagation();openShippingBoxModal(\'\'${escHtml(s.order_number||s.id)}\'\')">&#128230;</span>':''}${s._isPartialShip?` <span style="font-size:var(--t-xs);color:${s._allPendingOnHold?'var(--orange)':'var(--yellow)'};font-weight:700"><span class="ic ic-x"></span>${s._shippedCount} shipped · ${s._pendingCount} ${s._allPendingOnHold?'on hold':'pending'}</span>`:''}${s.on_hold&&!s._isPartialShip?` <span style="font-size:var(--t-xs);color:var(--orange);font-weight:700"><span class="ic ic-clock"></span>Hold</span>`:''}</td>
     <td style="font-size:var(--t-xs);font-family:var(--mono)">${multiTrack?`<span style="color:var(--yellow)" title="${allOrderLines.filter(x=>x.tracking_number).map(x=>(x.carrier?x.carrier+' ':'')+x.tracking_number).join('\n')}"><span class="ic ic-refresh"></span>${allOrderLines.filter(x=>x.tracking_number).map(x=>x.tracking_number).filter((v,i,a)=>a.indexOf(v)===i).length} shipments</span>`:repTracking?`<a href="${trackingUrl(repCarrier,repTracking)}" target="_blank" style="color:var(--teal);text-decoration:none" title="Track ${repCarrier} ${repTracking}">${repCarrier?repCarrier+' ':''}${repTracking} ↗</a>`:'<span style="color:var(--text3)">—</span>'}</td>
     <td style="display:flex;gap:4px">${s._res?_salesResActions(s):''}<span style="display:${s._res?'none':'contents'}">
-      ${fs==='Open'&&stock!==null?`<button class="btn btn-teal btn-sm" ${canFill?'':'disabled title="Insufficient stock"'} onclick="markPacked('${s.id}','${s.pn}',${s.qty||1})">Pack</button>`:''}
+      ${fs==='Open'&&stock!==null?`<button class="btn btn-teal btn-sm" ${canFill?'':'disabled title="'+(_alSt&&_alSt.state==='waiting'?'Stock is reserved for older order '+escHtml(allocHeldText(_alSt)):'Insufficient stock')+'"'} onclick="markPacked('${s.id}','${s.pn}',${s.qty||1})">Pack</button>`:''}
       ${fs==='Open'&&stock===null&&!s._grouped?`<button class="btn btn-sm" style="color:var(--orange);border-color:rgba(234,88,12,.3)" title="Record that you've placed this order with the vendor" onclick="openMarkDropshipOrderedModal('${s.id}','${s.pn}',${s.qty||1})">Mark Ordered</button>`:''}
       ${(fs==='Open'||fs==='Ordered')&&stock===null&&!s._grouped?`<button class="btn btn-sm" style="color:var(--purple);border-color:rgba(124,58,237,.3)" title="Drop-ship: no ERP stock record — mark shipped directly" onclick="openDropShipModal('${s.id}','${s.pn}',${s.qty||1})">↓ Mark Shipped</button>`:''}
       ${fs==='Open'&&s._grouped&&allDropShip?`<button class="btn btn-sm" style="color:var(--purple);border-color:rgba(124,58,237,.3)" title="All lines are drop-ship — mark entire order as shipped" onclick="openDropShipAllModal('${s.order_number}')">↓ Drop Ship All</button>`:''}
@@ -6590,7 +6591,7 @@ function renderSaleDetail(s){
     if((x.fulfillment_status||'Open')!=='Open')return true;
     const a=findAsm(x.pn);
     if(!a)return true; // drop-ship line — no stock to check, has its own fulfillment button
-    return(a.total_on_hand||0)>=(x.qty||1);
+    return allocCan(x,(a.total_on_hand||0),(x.qty||1));   // [v23.197] the units must be THIS order's (oldest order first)
   });
 
   const finLine=allLines.find(x=>x.financial_status)||allLines[0];
@@ -6645,7 +6646,7 @@ function renderSaleDetail(s){
 
     ${(openLines.length||packedLines.length||detailOrderFs==='Shipped')?`<div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
       <span style="font-size:var(--t-xs);font-weight:700;text-transform:uppercase;letter-spacing:.1em;color:var(--text3)">Fulfill</span>
-      ${openLines.length?`<button class="btn btn-teal btn-sm" ${allCanPack?'':`disabled title="Insufficient stock"`} onclick="packAllLines('${s.order_number||s.id}')">Pack All (${openLines.length})</button>`:''}
+      ${openLines.length?`<button class="btn btn-teal btn-sm" ${allCanPack?'':`disabled title="Not every item is available for this order: out of stock, or reserved for an older order"`} onclick="packAllLines('${s.order_number||s.id}')">Pack All (${openLines.length})</button>`:''}
 
       ${packedLines.length?`<button class="btn btn-primary btn-sm" onclick="openShipModal('${packedLines[0].id}','${packedLines[0].pn}',${packedLines[0].qty||1})">&#128666; Ship</button>`:''}
       ${(allLines.length>1&&(openLines.length||packedLines.length||shippedLines.length)&&!hasBoxLog(s.order_number||s.id))?`<button class="btn btn-sm" style="color:var(--orange);border-color:rgba(234,88,12,.3)" onclick="openShippingBoxModal('${s.order_number||s.id}')">&#128230; Log Box</button>`:''}
@@ -6749,7 +6750,8 @@ function renderSaleDetail(s){
     const lfs=line.fulfillment_status||'Open';
     const lIsPart=String(line.fulfillment_status||'').toLowerCase()==='partial',lDone=lIsPart?(Number(line.qty_shipped)||0):0;
     const lLeft=lDone>0?Math.max(0,(line.qty||1)-lDone):(line.qty||1);   // [v23.160] a partly shipped line needs stock for what is LEFT, not the whole line
-    const lcanFill=lstock!==null&&lstock>=lLeft;
+    const _lal=(lstock!==null&&['Open','Packed','On Hold','Partial','partial'].includes(lfs))?allocLine(line):null;   // [v23.197]
+    const lcanFill=lstock!==null&&(_lal&&_lal.state!=='untracked'?(_lal.state==='packed'||_lal.full||(_lal.state==='hold'&&_lal.alloc>=_lal.need)):lstock>=lLeft);
     // [BUILDABLE] Only meaningful for FG assemblies with a BOM that are short on hand - reuses the
     // same shared-pool buildability() engine the Production Queue uses, so this never disagrees with it.
     // [FIX] Same reasoning as the list-view badge above - use la.pn (the resolved assembly's
@@ -6765,14 +6767,14 @@ function renderSaleDetail(s){
       <td class="money-neutral" style="font-weight:700">${line.qty||1}${lIsPart?`<div style="font-size:var(--t-xs);font-weight:700;color:var(--orange);white-space:nowrap" title="Shipped so far, and still to ship">${lDone>0?lDone+' shipped &middot; '+lLeft+' left':'part shipped &middot; amount not recorded'}</div>`:''}</td>
       <td class="money" style="color:${lstock===null?'var(--text3)':lcanFill?'var(--green)':'var(--red)'};font-weight:700">
         ${lstock===null?(lfs==='Ordered'?'<span style="color:var(--orange);font-weight:600;font-size:var(--t-xs)">↓ Drop-ship (Ordered)</span>':'<span style="color:var(--purple);font-weight:600;font-size:var(--t-xs)">↓ Drop-ship</span>'):lstock}
-        ${lstock!==null&&!lcanFill?`<span style="font-size:var(--t-xs);color:var(--red)"> (need ${lLeft-lstock} more)</span>`:''}
+        ${lstock!==null&&!lcanFill?`<span style="font-size:var(--t-xs);color:var(--red)"> (${_lal&&_lal.state==='waiting'&&_lal.heldBy.length?'reserved for '+escHtml(allocHeldText(_lal)):'need '+Math.max(1,lLeft-(_lal?_lal.alloc:Math.max(0,lstock)))+' more'})</span>`:''}
         ${lIsBuildable?`<div class="sales-build-tag" style="font-size:var(--t-xs);font-weight:700;color:var(--orange);cursor:pointer" data-pn="${escHtml(la.pn)}" data-need="${Math.max(1,lLeft-Math.max(0,Number(lstock)||0))}" data-max="${lBuildInfo.maxBuild===Infinity?9999:lBuildInfo.maxBuild}" onmouseenter="salesBuildPop(this)" onmouseleave="salesBuildClose()" onclick="event.stopPropagation();salesBuildPop(this)" title="BOM components on hand can build up to ${lBuildInfo.maxBuild} unit(s) right now. Hover or click to package.">&#128295; ${lBuildCovers?'Buildable now':'Partially buildable ('+lBuildInfo.maxBuild+')'}</div>`:''}${_upBadge(lUpInfo)}
       </td>
       <td>${fsPill(lfs)}${shippedShortPill(line)}${line.shopify_fulfilled?` <span title="Fulfilled directly through Shopify, not tracked via ShipStation" style="font-size:var(--t-xs);color:var(--teal);font-weight:700">(Shopify)</span>`:''}</td>
       <td style="font-size:var(--t-xs);font-family:var(--mono)">${line.tracking_number?`<a href="${trackingUrl(line.carrier||'',line.tracking_number)}" target="_blank" style="color:var(--teal);text-decoration:none">${line.carrier?line.carrier+' ':''}${line.tracking_number} ↗</a>`:'<span style="color:var(--text3)">—</span>'}${line.return_tracking?`<div style="font-size:var(--t-xs);color:var(--purple);margin-top:2px"><span class="ic ic-arrow-back"></span>Return: ${line.return_tracking}${line.return_label_url?` <a href="${line.return_label_url}" target="_blank" style="color:var(--purple)">PDF ↗</a>`:''}</div>`:''}</td>
       <td style="white-space:nowrap;display:flex;gap:4px">
         ${lIsPart?`<button class="btn btn-teal btn-sm" title="Ship what is left of this line: enter the tracking number and the stock for the remaining units is taken out" onclick="shipTheRest('${line.id}')">Ship the rest${lDone>0?' ('+lLeft+')':''}</button><button class="btn btn-sm" title="What the ERP recorded for this line and anything ShipStation reported about this order" onclick="shipWhy('${line.id}')">Why not counted?</button>`:''}
-        ${lfs==='Open'&&lstock!==null?`<button class="btn btn-teal btn-sm" ${lcanFill?'':'disabled'} onclick="markPacked('${line.id}','${line.pn}',${line.qty||1})">Pack</button>`:''}
+        ${lfs==='Open'&&lstock!==null?`<button class="btn btn-teal btn-sm" ${lcanFill?'':'disabled'}${!lcanFill&&_lal&&_lal.state==='waiting'?' title="Stock is reserved for older order '+escHtml(allocHeldText(_lal))+'"':''} onclick="markPacked('${line.id}','${line.pn}',${line.qty||1})">Pack</button>`:''}
         ${lfs==='Open'&&lstock===null?`<button class="btn btn-sm" style="color:var(--orange);border-color:rgba(234,88,12,.3)" title="Record that you've placed this order with the vendor" onclick="openMarkDropshipOrderedModal('${line.id}','${line.pn}',${line.qty||1})">Mark Ordered</button>`:''}
         ${(lfs==='Open'||lfs==='Ordered')&&lstock===null?`<button class="btn btn-sm" style="color:var(--purple);border-color:rgba(124,58,237,.3)" title="Drop-ship: mark shipped directly — no inventory deduction" onclick="openDropShipModal('${line.id}','${line.pn}',${line.qty||1})">↓ Mark Shipped</button>`:''}
         ${lfs==='Packed'?`<button class="btn btn-primary btn-sm" onclick="openShipModal('${line.id}','${line.pn}',${line.qty||1})">Ship</button>`:''}
@@ -8128,7 +8130,16 @@ async function markPacked(saleId,pn,qty,opts){
   const prt=asm?null:partByPn(pn);
   if(!asm&&!prt){toast('SKU '+pn+' not found in assemblies or parts');return;}
   const oh=asm?(asm.total_on_hand||0):(prt.total_unpckgd||0);
-  if(oh<qty){
+  const _saleRow=S.sales.find(s=>s.id===saleId),_al=_saleRow?allocLine(_saleRow):null;
+  if(_al&&_al.state!=='untracked'){
+    // [v23.197] the units are promised oldest order first: a line can be covered on the shelf and still belong to an older order
+    if(_al.state!=='packed'&&!_al.full){
+      const _who=_al.heldBy.slice(0,3).join(', ');
+      if(!confirm(_al.state==='waiting'?('! Not this order\'s stock: '+_al.stock+' on hand, but it is reserved for older order'+(_al.heldBy.length>1?'s':'')+' '+_who+'.\nPack anyway as backorder? Stock will deduct when shipped.')
+        :_al.state==='partial'?('! Only '+_al.alloc+' of '+_al.need+' are available for this order'+(_who?' (the rest is reserved for '+_who+')':'')+'.\nPack anyway as backorder? Stock will deduct when shipped.')
+        :('! Low stock: have '+oh+', need '+qty+'.\nPack anyway as backorder? Stock will deduct when shipped.')))return;
+    }
+  }else if(oh<qty){
     if(!confirm('! Low stock: have '+oh+', need '+qty+'.\nPack anyway as backorder? Stock will deduct when shipped.'))return;
   }
   const sale=S.sales.find(s=>s.id===saleId);
@@ -10896,8 +10907,7 @@ function dlCoverageNote(){
  var h='',cut=new Date(Date.now()-350*864e5).toISOString().slice(0,10);
  if(!S._sales12&&!S._salesAll)h+='<div class="t3xs" style="margin:0 0 8px;color:var(--text3)">Loading the rest of the last 12 months of orders&hellip; Last order and 12-month sales fill in when it finishes.</div>';
  if(c&&c.earliest){
-   if(c.earliestCode&&c.earliest<c.earliestCode&&(new Date(c.earliestCode)-new Date(c.earliest))/864e5>45)
-     h+='<div style="margin:0 0 10px;padding:8px 12px;border:1px solid rgba(234,88,12,.45);border-radius:var(--r-md);font-size:var(--t-sm);line-height:1.5"><b style="color:var(--orange)">Dealer POs only go back to '+escHtml(c.earliestCode)+'.</b> Orders in the ERP go back to '+escHtml(c.earliest)+', but PO codes were only saved from '+escHtml(c.earliestCode)+', so earlier dealer orders cannot be matched to a dealer. <button class="btn btn-sm btn-teal" onclick="hpOpenImporter()">Fill in the PO codes</button></div>';
+   if(c.earliestCode&&c.earliest<c.earliestCode&&(new Date(c.earliestCode)-new Date(c.earliest))/864e5>45){}   // [v23.198] no banner here any more (it used to say "Dealer POs only go back to <date>"); the other banner stays suppressed in this case, as before
    else if(c.earliest>cut)
      h+='<div style="margin:0 0 10px;padding:8px 12px;border:1px solid rgba(234,88,12,.45);border-radius:var(--r-md);font-size:var(--t-sm);line-height:1.5"><b style="color:var(--orange)">Order history starts '+escHtml(c.earliest)+'.</b> Twelve months of dealer history needs the older orders imported. <button class="btn btn-sm btn-teal" onclick="hpOpenImporter()">Import history</button></div>';
  }
@@ -30337,6 +30347,84 @@ async function runUnpackPlan(pn,want){
 }
 window.runUnpackPlan=runUnpackPlan;
 
+/* ================= [v23.197] STOCK RESERVATION: WHO GETS THE UNITS ON THE SHELF =================
+   Before this, every order line was checked against the WHOLE shelf count on its own, so with 1 left and 5 orders for it every packing slip, Pack button and "ready to ship"
+   label said "go". Now the units on the shelf are handed out ONCE, in this order, and every screen that asks "can I pack this?" reads the same answer:
+     1. units already shipped but not yet taken off the shelf (a deduction still pending) are gone;
+     2. PACKED lines come first, whatever their age: they are in a box and hold their unit until it ships (stock only comes off at shipment, so the shelf count still includes them);
+     3. OPEN lines (and what is left of a part-shipped line) take what is left, OLDEST ORDER FIRST (order date, then order number), each SKU on its own;
+     4. ON HOLD lines come last and take nothing from the others: a held order must not keep a good customer waiting for the last unit
+        (setting alloc_holds_reserve = true makes them queue by age like open lines).
+   Per line the answer is: packed, ready (all its units are its own), partial (some), waiting (units exist but are reserved for older orders: it names them), or short (none on the shelf).
+   What is short is then offered what can be BUILT from parts, in the same order, so "buildable now" goes to the oldest orders first.
+   A negative shelf figure counts as 0 (nothing can be packed from it). NOTHING IS DEDUCTED here: stock still comes off only when the order ships. */
+function _allocClaimSort(x,y){return (x.tier-y.tier)||String(x.date).localeCompare(String(y.date))||String(x.order).localeCompare(String(y.order),undefined,{numeric:true})||String(x.id).localeCompare(String(y.id),undefined,{numeric:true});}
+function stockAlloc(fresh){
+  var now=Date.now(),c=S._alloc;
+  if(!fresh&&c&&c.arr===S.sales&&c.len===(S.sales||[]).length&&c.bump===(S._seriesBump||0)&&now-c.at<2000)return c;
+  var holdsReserve=!!(S.settings&&S.settings.alloc_holds_reserve),groups={};
+  (S.sales||[]).forEach(function(s){
+    if(!s||!s.pn)return;
+    var fs=s.fulfillment_status||'Open',low=String(fs).toLowerCase(),date=String(s.sale_date||s.created_at||'9999').slice(0,10),tier=null,q=s.qty||1;
+    if(fs==='Packed')tier=0;else if(fs==='Open'||low==='partial')tier=1;else if(fs==='On Hold')tier=holdsReserve?1:2;
+    if(low==='partial')q=Math.max(0,q-(Number(s.qty_shipped)||0));
+    var gone=(s.deduct_pending===true)?(Number(s.deduct_qty)>0?Number(s.deduct_qty):((Number(s.qty_shipped)||0)||(s.qty||1))):0;
+    if(tier===null&&!gone)return;
+    var k=(_canonItem(s.pn)||{}).pn||s.pn,g=groups[k]||(groups[k]=[]);
+    if(gone)g.push({id:'gone:'+s.id,order:s.order_number||'',date:date,tier:-1,qty:gone,gone:true});
+    if(tier!==null&&q>0)g.push({id:s.id,order:s.order_number||'',date:date,tier:tier,qty:q,fs:fs});
+  });
+  var idx={},bySku={};
+  Object.keys(groups).forEach(function(k){
+    var cl=groups[k],a=findAsm(k),p=a?null:_findPart(k),raw=a?(Number(a.total_on_hand)||0):(p?(Number(p.total_unpckgd)||0):null);
+    var info={pn:k,raw:raw,oh:raw===null?null:Math.max(0,raw),reserved:0,free:0,isAsm:!!a};bySku[k]=info;
+    cl.sort(_allocClaimSort);
+    if(raw===null){cl.forEach(function(c){if(!c.gone)idx[c.id]={state:'untracked',need:c.qty,alloc:c.qty,full:true,stock:null,order:c.order,sku:k,heldBy:[],short:0,backorder:0,buildAlloc:0};});return;}
+    var avail=info.oh,holders=[],froze=false;
+    cl.forEach(function(c){
+      if(c.tier>=2&&!froze){info.free=avail;froze=true;}
+      var al=Math.min(avail,c.qty);avail-=al;
+      if(c.gone){if(al>0)holders.push({order:c.order,gone:true});return;}
+      var heldBy=[];
+      if(al<c.qty)holders.forEach(function(h){if(!h.gone&&h.order!==c.order&&heldBy.indexOf(h.order)<0)heldBy.push(h.order);});
+      var r={need:c.qty,alloc:al,full:al>=c.qty,stock:info.oh,order:c.order,sku:k,tier:c.tier,fs:c.fs,heldBy:heldBy,short:Math.max(0,c.qty-al),buildAlloc:0,backorder:0,hasBOM:false};
+      if(c.tier===0){r.state='packed';r.full=true;r.heldBy=[];r.short=0;}
+      else if(c.tier===2||c.fs==='On Hold')r.state='hold';
+      else r.state=al>=c.qty?'ready':(al>0?'partial':(heldBy.length?'waiting':'short'));
+      if(al>0&&c.tier<=1)holders.push({order:c.order});
+      if(c.tier<=1)info.reserved+=al;
+      idx[c.id]=r;
+    });
+    if(!froze)info.free=avail;
+    // what is short is offered what can be built from parts, oldest order first
+    var needBuild=cl.some(function(c){var r=idx[c.id];return r&&c.tier===1&&r.short>0;});
+    if(needBuild&&a){
+      var cap=0,hasBOM=false;
+      try{var b=buildability(a.pn);if(b&&b.hasBOM){hasBOM=true;cap=(b.maxBuild===Infinity)?1e9:(b.maxBuild||0);}}catch(e){}
+      cl.forEach(function(c){var r=idx[c.id];if(!r||c.tier!==1)return;r.hasBOM=hasBOM;if(r.short>0){var ba=hasBOM?Math.min(cap,r.short):0;cap-=ba;r.buildAlloc=ba;r.backorder=r.short-ba;}});
+    }else cl.forEach(function(c){var r=idx[c.id];if(r&&c.tier===1)r.backorder=r.short;});
+  });
+  S._alloc={arr:S.sales,len:(S.sales||[]).length,bump:S._seriesBump||0,at:now,idx:idx,bySku:bySku};
+  return S._alloc;
+}
+// the answer for one sales line (null when the line holds no claim on stock: shipped, cancelled, pre-order...)
+function allocLine(l){
+  if(!l||l.id==null)return null;
+  var A=stockAlloc(),r=A.idx[l.id];
+  if(!r)return null;
+  if(r.state!=='untracked'){   // the shelf was counted, received or shipped since this was worked out: work it out again
+    var sk=A.bySku[r.sku],a=findAsm(r.sku),p=a?null:_findPart(r.sku),cur=a?(Number(a.total_on_hand)||0):(p?(Number(p.total_unpckgd)||0):null);
+    if(sk&&cur!==sk.raw){A=stockAlloc(true);r=A.idx[l.id];if(!r)return null;}
+  }
+  return r;
+}
+function allocCan(l,stock,need){var al=stock!==null?allocLine(l):null;return stock!==null&&(al&&al.state!=='untracked'?(al.state==='packed'||al.full||(al.state==='hold'&&al.alloc>=al.need)):stock>=need);}
+function allocHeldText(r){var o=(r&&r.heldBy)||[];return o.length?o.slice(0,2).join(', ')+(o.length>2?' and '+(o.length-2)+' more':''):'';}
+function allocReservedTag(pn){
+  try{var A=stockAlloc(),k=(_canonItem(pn)||{}).pn||pn,i=A.bySku[k];if(!i||!(i.reserved>0))return '';
+    return ' <span class="t3xs" style="font-weight:600;color:var(--text3);white-space:nowrap" title="'+escHtml('Units set aside for open orders (packed orders first, then the oldest order first). Free to promise: '+i.free+'.')+'">&middot; '+i.reserved+' reserved</span>';}catch(e){return '';}
+}
+window.stockAlloc=stockAlloc;window.allocLine=allocLine;window.allocHeldText=allocHeldText;window.allocReservedTag=allocReservedTag;
 function _isOpenDemandStatus(fs){
   // A line is open demand until it physically ships (stock deducts at ship): Open, Packed (set aside
   // but not deducted), Partial (split order remainder), and On Hold all still consume future stock.
@@ -30499,7 +30587,7 @@ function renderPackQueue(){
       <td class="pn" style="color:var(--teal)">${dispPn(r)}${!sf.type?typeBadge(r.type):''}</td>
       <td style="max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--t-sm)">${r.description||''}${r.b.hasBOM?'':' <span style="font-size:8px;color:var(--text3)">(no BOM)</span>'}</td>
       <td style="font-size:var(--t-xs);font-family:var(--mono);color:var(--text3)">${r.location||'—'}</td>
-      <td class="money" style="color:${(r.total_on_hand||0)<=0?'var(--red)':'var(--text)'};font-weight:700">${dispOH(r.total_on_hand,r.backorder_qty)}</td>
+      <td class="money" style="color:${(r.total_on_hand||0)<=0?'var(--red)':'var(--text)'};font-weight:700">${dispOH(r.total_on_hand,r.backorder_qty,r.pn)}</td>
       <td class="money-neutral">${r.demand||'—'}</td>
       <td class="money-neutral">${r.fcDemand||'—'}</td>
       <td class="money" style="color:${r.suggested>0?'var(--orange)':'var(--text3)'};font-weight:700">${r.suggested||'—'}</td>
@@ -43126,16 +43214,26 @@ function _slipShow(w,html){
 function _slipLineInfo(l){
   var fs=l.fulfillment_status||'Open',need=l.qty||1;
   var a=findAsm(l.pn)||findAsm(String(l.pn||'').toUpperCase()),p=a?null:_findPart(l.pn);
-  var stock=a?(a.total_on_hand||0):(p?(p.total_unpckgd||0):null);
+  var raw=a?(a.total_on_hand||0):(p?(p.total_unpckgd||0):null);
+  var stock=raw===null?null:Math.max(0,raw);   // [v23.197] a negative figure is 0 on a slip: nothing can be packed from it
   var group=(fs==='Shipped'||fs==='Delivered')?'shipped':fs==='On Hold'?'hold':null;
-  var canFill=stock===null||stock>=need,short=stock===null?0:Math.max(0,need-Math.max(0,stock)),build=null,hasBOM=false,backorder=0;
-  if(stock!==null&&!canFill&&a){
-    try{var b=buildability(a.pn);if(b&&b.hasBOM){hasBOM=true;var mx=(b.maxBuild===Infinity)?short:(b.maxBuild||0);if(mx>0)build={max:mx,covers:mx>=short};}}catch(e){}
+  // [v23.197] the units on the shelf are handed out once, oldest order first (see stockAlloc): this line is "ready" only if they are ITS units
+  var al=null;if(stock!==null&&group===null){try{al=allocLine(l);}catch(e){al=null;}}
+  var canFill,short,build=null,hasBOM=false,backorder=0;
+  if(al&&al.state!=='untracked'){
+    canFill=al.state==='packed'||al.full;short=al.state==='packed'?0:Math.max(0,al.need-al.alloc);hasBOM=!!al.hasBOM;
+    if(!canFill){backorder=al.backorder;if(al.buildAlloc>0)build={max:al.buildAlloc,covers:al.buildAlloc>=short};}
+  }else{
+    canFill=stock===null||stock>=need;short=stock===null?0:Math.max(0,need-stock);
+    if(stock!==null&&!canFill&&a){
+      try{var b=buildability(a.pn);if(b&&b.hasBOM){hasBOM=true;var mx=(b.maxBuild===Infinity)?short:(b.maxBuild||0);if(mx>0)build={max:mx,covers:mx>=short};}}catch(e){}
+    }
+    // [v23.31] Backorder = what is still short after everything that can be built from components is counted.
+    if(!canFill)backorder=Math.max(0,short-(build?Math.min(build.max,short):0));
   }
   if(!group)group=canFill?'ready':'short';
-  // [v23.31] Backorder = what is still short after everything that can be built from components is counted.
-  if(!canFill)backorder=Math.max(0,short-(build?Math.min(build.max,short):0));
-  return {fs:fs,stock:stock,need:need,drop:stock===null,canFill:canFill,short:short,build:build,hasBOM:hasBOM,backorder:backorder,group:group};
+  return {fs:fs,stock:stock,need:need,drop:stock===null,canFill:canFill,short:short,build:build,hasBOM:hasBOM,backorder:backorder,group:group,
+    state:al?al.state:(canFill?'ready':'short'),alloc:al?al.alloc:(canFill?need:Math.min(stock||0,need)),heldBy:al?al.heldBy:[]};
 }
 var _SLIP_GROUPS={
   ready:{label:'Ready to ship',color:'#15803d',bg:'#f0fdf4'},
@@ -43146,19 +43244,36 @@ var _SLIP_GROUPS={
 function _slipStockPref(){try{return localStorage.getItem('tgk_slip_stock')!=='0';}catch(e){return true;}}
 function _slipStockCell(i){
   var st='padding:4px 8px;font-size:var(--t-sm);line-height:1.25;text-align:center;border-bottom:1px solid var(--bg3);white-space:nowrap;vertical-align:top',h;
-  var sm='font-size:9.5px;font-weight:700;line-height:1.3';
-  if(i.group==='shipped')h='<span style="color:var(--text3)">&mdash;</span>';
+  var sm='font-size:9.5px;font-weight:700;line-height:1.3',esc=_packingSlipEsc;
+  if(i.group==='shipped')h='<span style="color:var(--text3)">?</span>';
   else if(i.drop)h='<span style="color:var(--purple);font-weight:700;font-size:9.5px">Drop-ship</span>';
   else{
     h='<b style="font-size:var(--t-md);color:'+(i.canFill?'var(--green)':'var(--red)')+'">'+i.stock+'</b>';
     if(!i.canFill){
       h+='<div style="'+sm+';color:var(--red)">short '+i.short+'</div>';
+      if(i.state==='waiting'&&i.heldBy.length)h+='<div style="'+sm+';color:var(--orange)">Reserved for '+esc(i.heldBy.slice(0,2).join(', '))+(i.heldBy.length>2?' +'+(i.heldBy.length-2):'')+'</div>';
+      else if(i.state==='partial')h+='<div style="'+sm+';color:var(--orange)">'+i.alloc+' of '+i.need+' ready</div>';
       if(i.build)h+='<div style="'+sm+';color:var(--orange)">'+(i.build.covers?'Buildable now':'Can build '+i.build.max)+'</div>';
       else h+='<div style="'+sm+';color:var(--text3)">Not buildable</div>';
       if(i.backorder>0)h+='<div style="'+sm+';color:var(--red)">Backorder '+i.backorder+'</div>';
     }
   }
   return '<td class="ix" style="'+st+'">'+h+'</td>';
+}
+// [v23.197] across the TOP of a slip whose items cannot all be packed now: it says which, and (when the unit is on the shelf but promised to an older order) whose it is.
+// Internal: it goes with the stock column, so "Show stock + buildable" hides it for a copy that goes in the box.
+function _slipReserveBannerHtml(infos){
+  var esc=_packingSlipEsc,act=(infos||[]).filter(function(x){return x.i.group!=='shipped'&&x.i.group!=='hold'&&!x.i.drop;});
+  var bad=act.filter(function(x){return !x.i.canFill;});
+  if(!bad.length)return '';
+  var none=bad.length===act.length;
+  var why=bad.map(function(x){var i=x.i,sku=esc(dispSku(x.l.pn)),who=esc(i.heldBy.slice(0,2).join(', '))+(i.heldBy.length>2?' and '+(i.heldBy.length-2)+' more':'');
+    if(i.state==='waiting')return sku+': '+i.stock+' in stock, reserved for older order '+who;
+    if(i.state==='partial')return sku+': only '+i.alloc+' of '+i.need+' available'+(i.heldBy.length?' (the rest is reserved for '+who+')':'');
+    return sku+': out of stock'+(i.build?(i.build.covers?' (buildable)':' (can build '+i.build.max+')'):'');}).join(' &middot; ');
+  return '<div class="slip-reserve ix" style="border-bottom:3px solid #111"><div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:8px 18px;background:'+(none?'#b91c1c':'#c2410c')+';color:#fff">'
+    +'<span style="border:2.5px solid #fff;padding:2px 12px;font-weight:900;font-size:var(--t-xl);letter-spacing:.1em;white-space:nowrap">'+(none?'NOT READY TO PACK':'ONLY PART CAN BE PACKED')+'</span>'
+    +'<span style="flex:1;min-width:190px;font-size:var(--t-md);font-weight:700;line-height:1.35">'+why+'</span></div></div>';
 }
 function _slipSplitBannerHtml(by){
   var parts=['ready','short','hold','shipped'].filter(function(k){return by[k].length;}).map(function(k){
@@ -43361,6 +43476,7 @@ function _packingSlipWrapHtml(lines,pr,forcePx){
 
   return '<div class="wrap">'
     +_slipFlagBannerHtml(lines)
+    +_slipReserveBannerHtml(infos)
     +_slipBillBannerHtml(_slipBillInfo(lines,pr))
     +'<div style="position:relative;padding:10px 18px 9px;display:flex;align-items:flex-start;justify-content:space-between;border-bottom:1px solid var(--border)">'
     +'<div style="position:absolute;bottom:0;left:0;right:0;height:3px;background:'+GR+'"></div>'
