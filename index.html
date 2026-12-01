@@ -710,7 +710,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.203';
+const TGK_ERP_VERSION = 'v23.204';
 const TGK_ERP_BUILD_DATE = '2026-11-18';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -26436,19 +26436,27 @@ function nextBreakHint(p, qty){
 }
 
 function addToCart(pn, qty, _noKit){
-  // [v23.200] a part that is bought as part of a kit: offer the kit instead (the kit is what the vendor sells; checking it in stocks this part with the rest)
+  // [v23.200/204] a part that is bought as part of a kit: offer the kit instead (the kit is what the vendor sells; checking it in stocks this part with the rest).
+  // The kit is made to COVER this part (at least that many kits): the other parts of the kit being added afterwards never add the same kits again.
+  let _loose=false;
   if(!_noKit&&!kitDef(pn)){
     const _kc=kitsContaining(pn).filter(function(c){return kitResolve(c);})[0];
     if(_kc){const _k=kitResolve(_kc),_it=_k.items.find(function(i){return i.pn===kitCanon(pn);}),_need=Math.max(1,parseInt(qty)||1);
-      if(_it){const _n=Math.ceil(_need/_it.qty);
-        if(confirm(dispSku(pn)+' is bought as part of kit '+dispSku(_kc)+' ('+_it.qty+' per kit; each kit arrives as '+kitDescribe(_kc)+').\n\nOK = add '+_n+' x kit '+dispSku(_kc)+' to the cart instead\nCancel = add '+_need+' x '+dispSku(pn)+' on its own'))return addToCart(_kc,_n,true);}}
+      if(_it){const _n=Math.ceil(_need/_it.qty-1e-9);
+        if(confirm(dispSku(pn)+' is bought as part of kit '+dispSku(_kc)+' ('+_it.qty+' per kit; each kit arrives as '+kitDescribe(_kc)+').\n\nOK = make sure the cart has '+_n+' x kit '+dispSku(_kc)+' (that covers this part; the other parts of the kit need no extra kits)\nCancel = add '+_need+' x '+dispSku(pn)+' on its own')){
+          const _ex=S.poCart.find(function(c){return kitCanon(c.pn)===_kc;});
+          if(_ex&&(Number(_ex.qty)||0)>=_n){toast(dispSku(_kc)+' is already in the cart with '+_ex.qty+' kit'+(_ex.qty===1?'':'s')+': that covers '+dispSku(pn));return;}
+          if(_ex){_ex.qty=_n;saveCart();toast('Kit '+dispSku(_kc)+' raised to '+_n+' in the cart (covers '+dispSku(pn)+')');render();return;}
+          return addToCart(_kc,_n,true);
+        }
+        _loose=true;}}
   }
   qty=Math.max(1,parseInt(qty)||1);
   const ex=S.poCart.find(c=>c.pn===pn);
   const part=partByPn(pn);
   const unitCost=part?costForQty(part,qty):0;
   if(ex){ex.qty+=qty;}
-  else{S.poCart.push({pn,qty,unitCost});}
+  else{S.poCart.push(_loose?{pn,qty,unitCost,loose:true}:{pn,qty,unitCost});}
   saveCart();
   toast(qty+'x '+dispSku(pn)+' added to PO cart');
   render();
@@ -26542,6 +26550,7 @@ function loadCart(){
   }catch(e){}
 }
 async function submitPOCart(){
+  try{kitCartNormalize();}catch(_e){}
   if(!S.poCart.length)return;
   const pm={};S.parts.forEach(p=>pm[p.pn]=p);
   const groups={};
@@ -27475,6 +27484,45 @@ function kitRenamePn(oldPn,newPn){
     out[nk]=Object.assign({},d,{items:(d.items||[]).map(function(i){if(i.pn===oldPn){changed=true;return Object.assign({},i,{pn:newPn});}return i;})});});
   return changed?kitsSave(out,'Kits followed a rename: '+oldPn+' to '+newPn):Promise.resolve(true);
 }
+/* ================= [v23.204] ORDERING A KIT IS ONE DECISION =================
+   The parts inside a purchase kit are never ordered on their own, so each of them suggesting its own quantity (and each adding its own kits to the cart) ordered the kit once PER PART: four parts, four times the kits.
+   Now the loose parts never suggest: the KIT part shows one suggestion, the most kits any of its parts calls for (judged by each part's own rule: Build to order, or reorder point and demand). A part inside a kit that
+   reaches the cart some other way is folded into its kit there, once (the most any part needs, not the sum). */
+var _kitIdxCache={ref:undefined,comp:{},cont:{}};
+function _kitIdx(){
+  var m=S.settings&&S.settings.purchase_kits;if(_kitIdxCache.ref===m)return _kitIdxCache;
+  var comp={},cont={};
+  if(m&&typeof m==='object')Object.keys(m).forEach(function(c){var d=m[c];if(!d||!Array.isArray(d.items)||!d.items.length)return;var kc=kitCanon(c);cont[kc]=1;d.items.forEach(function(i){var k=kitCanon(i.pn);if(k!==kc)(comp[k]=comp[k]||[]).push(kc);});});
+  _kitIdxCache={ref:m,comp:comp,cont:cont};return _kitIdxCache;
+}
+function kitRole(pn){var x=_kitIdx(),k=kitCanon(pn);return x.cont[k]?'container':(x.comp[k]?'component':null);}
+function kitSuggestedQty(p){
+  var kit=kitResolve(p.pn);
+  if(!kit||!kit.items.length||kit.bad.length)return _calcSuggestedQtyRaw(p);   // a kit that cannot be resolved is judged as an ordinary part
+  var best=0;
+  kit.items.forEach(function(i){if(i.kind!=='part')return;var raw=_calcSuggestedQtyRaw(i.pn===kit.pn?p:i.rec);if(raw>0)best=Math.max(best,Math.ceil(raw/i.qty-1e-9));});
+  var moq=p.moq||0;if(best>0&&moq>0&&best<moq)best=moq;
+  return best;
+}
+// loose parts of a kit that reached the cart become the kit, once (the most any part needs)
+function kitCartNormalize(){
+  var cart=S.poCart||[],add={},changed=false;
+  var keep=cart.filter(function(c){
+    if(c.loose||kitRole(c.pn)!=='component')return true;
+    var kc=(_kitIdx().comp[kitCanon(c.pn)]||[]).filter(function(x){return kitResolve(x);})[0];if(!kc)return true;
+    var kit=kitResolve(kc),it=kit.items.find(function(i){return i.pn===kitCanon(c.pn);});if(!it)return true;
+    add[kc]=Math.max(add[kc]||0,Math.ceil((Number(c.qty)||1)/it.qty-1e-9));changed=true;return false;
+  });
+  if(!changed)return false;
+  Object.keys(add).forEach(function(kc){
+    var ex=keep.find(function(c){return kitCanon(c.pn)===kc;});
+    if(ex){if(add[kc]>(Number(ex.qty)||0))ex.qty=add[kc];}
+    else{var kp=partByPn(kc)||findAsm(kc);keep.push({pn:kc,qty:add[kc],unitCost:(kp&&partByPn(kc))?costForQty(kp,add[kc]):0});}
+  });
+  S.poCart=keep;try{saveCart();}catch(e){}
+  try{toast('Parts that come in a kit were folded into the kit: '+Object.keys(add).map(function(k){return add[k]+' x '+dispSku(k);}).join(', '),6000);}catch(e){}
+  return true;
+}
 function buildOnOrderMap(){
   // One pass over all POs → map of pn → open (unreceived) qty. Invalidate by setting S._onOrderMap=null on any PO mutation.
   const m={},dm={};
@@ -27518,11 +27566,18 @@ function openOrderedQty(pn) {
 // stockPosition = on hand - reserved for backorders - promised to open orders + already on order. A part needs reordering when that position is at or
 // below its reorder point AND there is something to order.
 function stockPosition(p){return (p.total_unpckgd||0)-boReserved(p.pn)-(openOrderDemand(p.pn)||0)+(openOrderedQty(p.pn)||0);}
-function partNeedsReorder(p){
-  {const _k=kitResolve(p&&p.pn);if(_k&&!_k.includesSelf)return false;}   // [v23.200] a kit part that is only a container never has stock to run out of
+function _partNeedsReorderRaw(p){
  if(!p||p.discontinued)return false;
- if(p.build_to_order)return calcSuggestedQty(p)>0;
- return stockPosition(p)<=calcReorderPoint(p)&&calcSuggestedQty(p)>0;
+ if(p.build_to_order)return _calcSuggestedQtyRaw(p)>0;
+ return stockPosition(p)<=calcReorderPoint(p)&&_calcSuggestedQtyRaw(p)>0;
+}
+function partNeedsReorder(p){
+ if(!p||p.discontinued)return false;
+ const _r=kitRole(p.pn);
+ if(_r==='component')return false;               // [v23.204] ordered only as its kit
+ if(_r==='container'){const _k=kitResolve(p.pn);
+   if(_k&&_k.items.length&&!_k.bad.length)return _k.items.some(function(i){return i.kind==='part'&&_partNeedsReorderRaw(i.pn===_k.pn?p:i.rec);})&&calcSuggestedQty(p)>0;}   // the kit is flagged when any of its parts would be
+ return _partNeedsReorderRaw(p);
 }
 // (v23.90) Why the ERP thinks a part is packaging when nobody has said so, in words. null = it does not think so.
 function packagingGuess(p){
@@ -27696,6 +27751,12 @@ function btoPullNeed(p){
   return need;
 }
 function calcSuggestedQty(p) {
+  if(p&&p.pn){const _r=kitRole(p.pn);
+    if(_r==='component')return 0;               // [v23.204] a part that comes in a kit is only ever ordered as the kit
+    if(_r==='container')return kitSuggestedQty(p);}
+  return _calcSuggestedQtyRaw(p);
+}
+function _calcSuggestedQtyRaw(p) {
   if(p.build_to_order){
     const pull=btoPullNeed(p);
     const avail=Math.max(0,(p.total_unpckgd||0)-boReserved(p.pn)-(openOrderDemand(p.pn)||0)); // [v23.33] units already promised to open orders
@@ -28138,6 +28199,18 @@ async function discontinueStaleSelected(){
   else toast('<span class="ic ic-database"></span>'+ids.length+' stale part'+(ids.length===1?'':'s')+' discontinued.',4000);
 }
 function getPlanningStatus(p) {
+  const _r=p&&p.pn?kitRole(p.pn):null;
+  if(_r==='component')return 'Build to Order';   // [v23.204] it is ordered only as part of its kit: the kit carries the status
+  if(_r==='container'){const _k=kitResolve(p.pn);
+    if(_k&&_k.items.length&&!_k.bad.length){
+      if(partNeedsReorder(p))return 'Order Now';
+      if(_k.items.some(function(i){return i.kind==='part'&&(openOrderedQty(i.pn)||0)>0;}))return 'On Order';
+      const _sts=_k.items.filter(function(i){return i.kind==='part';}).map(function(i){return _getPlanningStatusRaw(i.pn===_k.pn?p:i.rec);});
+      return _sts.every(function(x){return x==='Build to Order';})?'Build to Order':(_sts.find(function(x){return x!=='Order Now';})||'OK');
+    }}
+  return _getPlanningStatusRaw(p);
+}
+function _getPlanningStatusRaw(p) {
   if(p.build_to_order){
     const _pull=btoPullNeed(p);
     const _avail=Math.max(0,(p.total_unpckgd||0)-boReserved(p.pn));
@@ -28146,7 +28219,7 @@ function getPlanningStatus(p) {
   }
   const oh=p.total_unpckgd||0;
   const rp=calcReorderPoint(p);
-  const sq=calcSuggestedQty(p);
+  const sq=_calcSuggestedQtyRaw(p);
   const moq=p.moq||0;
   const onOrder=openOrderedQty(p.pn);
   const reserved=boReserved(p.pn);
@@ -42426,6 +42499,7 @@ function openCart(){renderCartPanel();document.getElementById('cart-overlay').cl
 function closeCart(){document.getElementById('cart-overlay').classList.remove('open');document.getElementById('cart-panel').classList.remove('open');}
 function updateCartBadge(){var b=document.getElementById('cart-badge');if(!b)return;var n=(S.poCart||[]).length;b.textContent=n||'';b.classList.toggle('show',n>0);}
 function renderCartPanel(){
+  try{kitCartNormalize();}catch(_e){}
   var body=document.getElementById('cart-body');
   var foot=document.getElementById('cart-foot');
   var vc=document.getElementById('cart-vendor-count');
