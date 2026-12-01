@@ -710,7 +710,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.204';
+const TGK_ERP_VERSION = 'v23.205';
 const TGK_ERP_BUILD_DATE = '2026-11-18';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -921,7 +921,7 @@ function computeDemand(){
     if(!a||!ad)return 1;
     const wk=ad.wk12>0?ad.wk12:ad.wk4;
     if(!(wk>0))return 1; // no sales history to judge buffer against — assume full urgency (safer default)
-    const weeksOfSupply=Math.max(0,a.total_on_hand||0)/wk;
+    const weeksOfSupply=Math.max(0,(a.total_on_hand||0)-(asmOpenNeed(pn)||0))/wk;   // [v23.205] after the open orders
     if(weeksOfSupply<=2)return 1;      // at/near where it would need reordering — full component demand
     if(weeksOfSupply<=6)return 0.5;    // moderately buffered — partial demand, some replenishment still sensible
     return 0;                          // well-buffered — no near-term production planned, don't pull components in
@@ -1431,12 +1431,12 @@ function _asmBuildable(a){
  return (S._lsCache[k]=ok);
 }
 function liveStatus(a){
- if(a&&a.stage==='dev')return 'dev';
- const oh=a.total_on_hand||0;
- const wk=asmAvgWk(a);
- if(oh<=0)return _asmBuildable(a)?'build':'critical';
- if(wk>0&&oh<wk*2)return 'low';
- return 'ok';
+if(a&&a.stage==='dev')return 'dev';
+const oh=(a.total_on_hand||0)-(asmOpenNeed(a.pn)||0);   // [v23.205] what is left once the orders already sold are met
+const wk=asmAvgWk(a);
+if(oh<=0)return _asmBuildable(a)?'build':'critical';
+if(wk>0&&oh<wk*2)return 'low';
+return 'ok';
 }
 const wks = p => { const w=effectiveWkDemand(p); return w>0 ? Math.round(Math.max(0,(p.total_unpckgd||0)-boReserved(p.pn))/w) : null; };
 const wkColor = w => w===null?'var(--green)':w<2?'var(--red)':w<6?'var(--yellow)':'var(--green)';
@@ -27565,7 +27565,7 @@ function openOrderedQty(pn) {
 // showed as below its reorder point (with a suggested order of 0).
 // stockPosition = on hand - reserved for backorders - promised to open orders + already on order. A part needs reordering when that position is at or
 // below its reorder point AND there is something to order.
-function stockPosition(p){return (p.total_unpckgd||0)-boReserved(p.pn)-(openOrderDemand(p.pn)||0)+(openOrderedQty(p.pn)||0);}
+function stockPosition(p){return (p.total_unpckgd||0)-boReserved(p.pn)-(openOrderDemand(p.pn)||0)-(p.build_to_order?0:(openDemandViaBuilds(p.pn)||0))+(openOrderedQty(p.pn)||0);}
 function _partNeedsReorderRaw(p){
  if(!p||p.discontinued)return false;
  if(p.build_to_order)return _calcSuggestedQtyRaw(p)>0;
@@ -27728,9 +27728,9 @@ function calcReorderPoint(p) {
 }
 
 function btoPullNeed(p){
-  // Build-to-order pull: units of this component needed RIGHT NOW to build the finished goods that
-  // use it back up to their coverage target. Stays 0 while those finished goods are well-stocked, so
-  // the part stays dormant ('Build to Order') until a finished good it feeds actually runs low.
+  // Build-to-order pull: units of this component needed RIGHT NOW to build the finished goods that use it up to what they need: the larger of the orders already sold and open and the sales
+  // coverage target, less what is on hand and on order [v23.205: it used to look at the coverage target and the shelf alone]. A finished good that is itself build-to-order has no coverage target:
+  // it is built, and its parts pulled, for exactly the open orders. Stays 0 while the finished goods are covered, so the part stays dormant ('Build to Order').
   const cov=S.buildCoverage||4;
   let need=0;
   const boms=bomsEff()||{};
@@ -27739,11 +27739,16 @@ function btoPullNeed(p){
     for(const i of items){ const t=i.item_type||'part'; if(i.child_pn===p.pn && t!=='assembly' && t!=='subassembly'){ line=i; break; } }
     if(!line)continue;
     const fg=(S._asmIdx&&S._asmIdx[parent])||asmByPn(parent);
-    if(!fg||fg.discontinued||fg.stage==='dev'||fg.build_to_order)continue;
-    const st=liveStatus(fg);
-    if(st!=='low'&&st!=='critical'&&st!=='build')continue;      // finished good is fine -> component not needed yet
-    const wk=asmAvgWk(fg);
-    const target=Math.max(1,_covUnitsWk(fg.pn,wk,cov));    // build back up to coverage weeks
+    if(!fg||fg.discontinued||fg.stage==='dev')continue;
+    const open=asmOpenNeed(fg.pn)||0;
+    let target;
+    if(fg.build_to_order){target=open;}
+    else{
+      const st=liveStatus(fg);
+      if(st!=='low'&&st!=='critical'&&st!=='build')continue;      // finished good is fine (after its open orders) -> component not needed yet
+      const wk=asmAvgWk(fg);
+      target=Math.max(1,_covUnitsWk(fg.pn,wk,cov),open);
+    }
     const short=Math.max(0, target-(fg.total_on_hand||0)-(openOrderedQty(fg.pn)||0));
     if(short<=0)continue;
     need += short*(line.qty||1);
@@ -27768,7 +27773,7 @@ function _calcSuggestedQtyRaw(p) {
   const max = p.max_qty || 0;
   const curr = p.total_unpckgd || 0;
   const reserved = boReserved(p.pn);
-  const committed = openOrderDemand(p.pn)||0; // [v23.33] units on open (unshipped) orders are already spoken for
+  const committed = (openOrderDemand(p.pn)||0)+(openDemandViaBuilds(p.pn)||0); // [v23.33] units on open (unshipped) orders are already spoken for; [v23.205] and the units that building the finished goods already sold will use
   const available = curr - reserved - committed; // can go negative: that shortfall belongs in the order quantity
   const onOrder = openOrderedQty(p.pn);
   const wkDemand = effectiveWkDemand(p); // weighted blend, 4wk used when trending up, manual avg as fallback
@@ -28222,7 +28227,7 @@ function _getPlanningStatusRaw(p) {
   const sq=_calcSuggestedQtyRaw(p);
   const moq=p.moq||0;
   const onOrder=openOrderedQty(p.pn);
-  const reserved=boReserved(p.pn);
+  const reserved=boReserved(p.pn)+(openDemandViaBuilds(p.pn)||0);   // [v23.205] spoken for: back orders and the finished goods already sold
   const effectiveStock=Math.max(0,oh-reserved)+onOrder;
   const effectiveOh=Math.max(0,oh-reserved);
   const wkDemand=effectiveWkDemand(p);
@@ -31054,6 +31059,35 @@ function _netAvail(pn,oh){ // [v23.86] NO LONGER USED for the backorder decision
   try{return oh-(openOrderDemand(pn)||0);}catch(e){return oh;}
 }
 window._netAvail=_netAvail;
+/* ================= [v23.205] PURCHASING AND PRODUCTION PLAN AGAINST OPEN ORDERS =================
+   Units already sold and not yet shipped are stock that is spoken for. The Pack Queue, Work Order and Build Planner already build up to "the larger of the open orders and the sales target, less what is on hand";
+   the status, the urgency and everything in Purchasing judged finished goods by what is on the shelf alone, so a finished good with 5 on hand and 5 sold read as fine and its parts were not ordered.
+   The same rule now runs everywhere. asmOpenNeed = the open orders on an item PLUS what building the assemblies that use it will take (an open order for a finished good reaches its sub-assemblies and parts);
+   asmUnmetBuild = the part of that not covered by what is on hand. A build-to-order finished good is built (and its parts bought) for exactly these orders, never for a forecast.
+   Shopify's in-stock / backorder decision is a separate rule (on hand, or buildable) and is not touched: open orders never reduce what the website shows. */
+var _parIdx={ref:null,idx:{}};
+function _ovbMemo(){var C=S._buildabilityCache;if(C)return C.__ovb||(C.__ovb={});if(!S._ovbLoose||Date.now()-S._ovbLoose.t>1500)S._ovbLoose={t:Date.now(),m:{}};return S._ovbLoose.m;}
+function _parentsOfItem(pn){
+  var E=bomsEff();
+  if(_parIdx.ref!==E){var idx={};Object.keys(E).forEach(function(par){(E[par]||[]).forEach(function(i){var k=(_canonItem(i.child_pn)||{}).pn||i.child_pn;(idx[k]=idx[k]||[]).push({parent:par,qty:Number(i.qty)||1});});});_parIdx={ref:E,idx:idx};}
+  return _parIdx.idx[(_canonItem(pn)||{}).pn||pn]||[];
+}
+function asmOpenNeed(pn,_depth){
+  _depth=_depth||0;if(_depth>6)return 0;
+  var memo=_ovbMemo(),k='N|'+pn;if(memo[k]!==undefined)return memo[k];
+  memo[k]=0;   // a BOM cycle counts nothing twice
+  var need=openOrderDemand(pn)||0;
+  _parentsOfItem(pn).forEach(function(r){var P=asmByPn(r.parent);if(!P||P.discontinued||isDev(P)||P.pn===pn)return;need+=Math.max(0,asmOpenNeed(P.pn,_depth+1)-(Number(P.total_on_hand)||0))*r.qty;});
+  memo[k]=need;return need;
+}
+function asmUnmetBuild(pn){var a=asmByPn(pn);return a?Math.max(0,asmOpenNeed(pn)-(Number(a.total_on_hand)||0)):0;}
+// units of a PART that building what is already sold will consume
+function openDemandViaBuilds(partPn){
+  var memo=_ovbMemo(),k='P|'+partPn;if(memo[k]!==undefined)return memo[k];
+  var t=0;_parentsOfItem(partPn).forEach(function(r){var P=asmByPn(r.parent);if(!P||P.discontinued||isDev(P))return;t+=asmUnmetBuild(P.pn)*r.qty;});
+  memo[k]=t;return t;
+}
+window.asmOpenNeed=asmOpenNeed;window.openDemandViaBuilds=openDemandViaBuilds;
 function openOrderDemand(pn){
   var _canon=(_canonItem(pn)||{}).pn||pn; // [CANON] count sales placed under any SKU form for this item
   return _openDemandMap()[_canon]||0;
