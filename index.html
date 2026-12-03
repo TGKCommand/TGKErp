@@ -711,7 +711,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.210';
+const TGK_ERP_VERSION = 'v23.213';
 const TGK_ERP_BUILD_DATE = '2026-11-18';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -15133,7 +15133,7 @@ async function voidSweep(): Promise&lt;any&gt; {
 // [v23.77 #1] Who may call this function's ACTIONS (webhooks are separate and never gated). Mode comes from
 // the EDGE_AUTH_MODE secret: 'log' (default - allow, but record every call without an ERP login in error_log
 // so you can see which tool still needs updating), 'enforce' (refuse them), 'off'.
-const EDGE_BUILD = 'v23.116'
+const EDGE_BUILD = 'v23.118'
 const _gateLogged: Record&lt;string, number&gt; = {}
 async function authGate(req: Request, fn: string, action: string): Promise&lt;Response | null&gt; {
   const mode = (Deno.env.get('EDGE_AUTH_MODE') || 'log').toLowerCase()
@@ -15381,18 +15381,31 @@ async function hdFindRecords(n: string): Promise&lt;any[]&gt; {
   }
   return out
 }
-async function hdApplyOne(n: string, mode: string): Promise&lt;any&gt; {
+// [v23.118] SPLIT SHIP: after an order is released for a split shipment, put ShipStation's own "Split Ship" tag on it so the person packing sees it. Needs a tag named "Split Ship" to exist in ShipStation
+// (the API cannot create tags). A missing tag or a refused call never blocks the release: it is reported as 'tag: no-tag' / 'tag: failed'.
+async function hdTagSplit(orderId: any): Promise&lt;string&gt; {
+  try {
+    const tags: any = await hdSs('/accounts/listtags')
+    const list: any[] = Array.isArray(tags) ? tags : (tags.tags || [])
+    const t = list.find((x: any) =&gt; String(x?.name || '').trim().toLowerCase() === 'split ship')
+    if (!t) return 'no-tag'
+    await hdSs('/orders/addtag', { method: 'POST', body: JSON.stringify({ orderId: Number(orderId), tagId: Number(t.tagId) }) })
+    return 'tagged'
+  } catch (_e) { return 'failed' }
+}
+async function hdApplyOne(n: string, mode: string, split = false): Promise&lt;any&gt; {
   const bare = stripHash(n).trim()
+  if (/^(WARRANTY|SHERROR)[-_]/i.test(bare)) return { order: bare, result: 'skipped', why: 'warranty / ship-error orders are never held or released here' }
   const flagged = await db.from('sales').select('id').in('order_number', [bare, '#' + bare]).eq('risk_flagged', true).limit(1)
   if (flagged.data &amp;&amp; flagged.data.length) return { order: bare, result: 'skipped', why: 'flagged for fraud review: that flow owns this hold' }
   const recs = await hdFindRecords(bare)
   if (!recs.length) return { order: bare, result: 'notfound', why: 'ShipStation has no order with this number' }
-  let changed = 0, already = 0
+  let changed = 0, already = 0, tag = ''
   for (const o of recs) {
     const st = String(o.orderStatus || '')
     if (mode === 'release') {
-      if (st === 'on_hold') { await hdSs('/orders/restorefromhold', { method: 'POST', body: JSON.stringify({ orderId: Number(o.orderId) }) }); changed++ }
-      else if (st === 'awaiting_shipment') already++
+      if (st === 'on_hold') { await hdSs('/orders/restorefromhold', { method: 'POST', body: JSON.stringify({ orderId: Number(o.orderId) }) }); changed++; if (split) tag = await hdTagSplit(o.orderId) }
+      else if (st === 'awaiting_shipment' &amp;&amp; split &amp;&amp; !tag) { tag = await hdTagSplit(o.orderId); already++ }
     } else {
       if (st === 'awaiting_shipment') {
         let last: any = null, done = false
@@ -15418,14 +15431,14 @@ async function hdApplyOne(n: string, mode: string): Promise&lt;any&gt; {
       await db.from('sales').update({ fulfillment_status: 'On Hold' }).eq('order_number', v).in('fulfillment_status', ['Open', 'Partial', 'partial'])
     }
   }
-  return { order: bare, result: changed ? (mode === 'release' ? 'released' : 'held') : 'already', records: recs.length, changed, already }
+  return { order: bare, result: changed ? (mode === 'release' ? 'released' : 'held') : 'already', records: recs.length, changed, already, tag }
 }
-async function holdDeskApply(orders: string[], mode: string): Promise&lt;any&gt; {
+async function holdDeskApply(orders: string[], mode: string, split = false): Promise&lt;any&gt; {
   if (!Deno.env.get('SS_KEY')) return { error: 'SS_KEY or SS_SECRET not set' }
   const list = [...new Set(orders.map((x) =&gt; stripHash(String(x || '')).trim()).filter(Boolean))].slice(0, 10)
   const results: any[] = []
   for (const n of list) {
-    try { results.push(await hdApplyOne(n, mode)) }
+    try { results.push(await hdApplyOne(n, mode, split)) }
     catch (e) {
       const m = String((e as any)?.message || e)
       results.push({ order: n, result: m === 'busy' ? 'busy' : 'error', why: m === 'busy' ? 'ShipStation is busy: try again in a moment' : m })
@@ -15587,7 +15600,7 @@ async function handleRequest(req: Request): Promise&lt;Response&gt; {
   }
   if (body.action === 'hold_desk_apply') {
     const _m = body.mode === 'hold' ? 'hold' : 'release'
-    const _r = await holdDeskApply(Array.isArray(body.orders) ? body.orders : [], _m)
+    const _r = await holdDeskApply(Array.isArray(body.orders) ? body.orders : [], _m, body.split === true)
     return json(_r, _r.error ? 502 : 200)
   }
   if (body.action === 'hold_sync') return await holdSyncCore()
@@ -31640,7 +31653,7 @@ window.stockAlloc=stockAlloc;window.allocLine=allocLine;window.allocHeldText=all
    - an order ON HOLD whose every line is in stock or buildable: RELEASE (the oldest held order gets the free units first; an order that cannot be completed takes nothing).
    - an order OPEN whose lines are ALL short: HOLD.
    - an order with SOME lines available: a US (lower 48 + DC) order needs a REVIEW (it can be split-shipped); an international / territory / military order is simply held until every part is available.
-   Never touched: orders flagged for fraud review, orders with a packed line, orders mixed between held and open lines (ShipStation's own split), pre-orders, and orders a person decided on by hand.
+   Never touched: warranty / ship-error orders, drop-ship orders, orders flagged for fraud review, orders with a packed line, orders mixed between held and open lines (ShipStation's own split), pre-orders, and orders a person decided on by hand.
    Both switches are OFF until turned on. Auto-hold only looks at orders that arrived after it was switched on, so turning it on never mass-holds the existing queue. */
 var HD_NONCONUS=['PR','GU','VI','AS','MP','FM','MH','PW','AA','AE','AP','PUERTO RICO','GUAM','VIRGIN ISLANDS','AMERICAN SAMOA','NORTHERN MARIANA ISLANDS'];
 function hdBare(n){return String(n==null?'':n).replace(/^#+/,'').trim();}
@@ -31661,8 +31674,11 @@ function hdPlan(){
   Object.keys(byOrd).forEach(function(n){
     var all=byOrd[n],pend=all.filter(function(l){var f=l.fulfillment_status||'Open';return f==='Open'||f==='On Hold'||f==='Partial'||f==='partial'||f==='Packed';});
     if(!pend.length)return;
+    var rc=S._hdRecent&&S._hdRecent[n];if(rc&&Date.now()-rc<3*60000)return;   // just changed by the Hold Desk: let ShipStation and the realtime feed settle instead of flickering in and out of the lists
     if(all.some(function(l){return /^pre-?order$/i.test(String(l.fulfillment_status||''));}))return;
     if(all.some(function(l){return l.risk_flagged===true;}))return;
+    // drop-ship (vendor ships it: a vendor reference, an Ordered line, or no stock record here) is handled by hand, never by the Hold Desk
+    if(pend.some(function(l){return l.dropship_order_ref||l.fulfillment_status==='Ordered'||!(findAsm(l.pn)||_findPart(l.pn));}))return;
     var held=pend.every(function(l){return l.fulfillment_status==='On Hold';});
     var open=pend.every(function(l){return (l.fulfillment_status||'Open')==='Open';});
     if(!held&&!open)return;
@@ -31712,7 +31728,7 @@ function hdPlan(){
   openO.forEach(function(o){
     var dc=cfg.dec[o.n];
     if(o.all){plan.ok++;return;}
-    if(dc&&dc.action==='split')return;   // somebody chose to ship what is available: leave it alone
+    if(dc&&(dc.action==='split'||dc.action==='released'))return;   // somebody chose to ship it (or it was just released): leave it alone
     var auto=!!cfg.since&&String(o.created)>=cfg.since;
     if(o.okN===0){o.why='nothing available yet';o.auto=auto;plan.hold.push(o);return;}
     if(o.domestic){o.why=o.okN+' of '+o.total+' available: split-ship?';o.auto=auto;o.willHold=true;plan.review.push(o);return;}
@@ -31721,11 +31737,11 @@ function hdPlan(){
   return plan;
 }
 window.hdPlan=hdPlan;
-async function hdPush(orders,mode){
+async function hdPush(orders,mode,split){
   var out=[];
   for(var i=0;i<orders.length;i+=5){
     var chunk=orders.slice(i,i+5);
-    var res=await fetch(SUPA_URL+'/functions/v1/shipstation-ship',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+SUPA_KEY},body:JSON.stringify({action:'hold_desk_apply',orders:chunk,mode:mode})});
+    var res=await fetch(SUPA_URL+'/functions/v1/shipstation-ship',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+SUPA_KEY},body:JSON.stringify({action:'hold_desk_apply',orders:chunk,mode:mode,split:split===true})});
     var d=await res.json().catch(function(){return {};});
     if(!res.ok){chunk.forEach(function(n){out.push({order:n,result:'error',why:d.error||('HTTP '+res.status)});});break;}
     (d.results||[]).forEach(function(r){out.push(r);});
@@ -31744,16 +31760,23 @@ async function hdNotify(snippet){
   targets.forEach(function(t){if(t)db.from('chat_notifications').insert({to_email:t,from_name:'Hold Desk',snippet:snippet.slice(0,150)}).then(function(){});});
 }
 // applies a list of orders (release or hold), reports, and refreshes. who: 'auto' or a person's click
-async function hdApply(orders,mode,who){
-  var res=await hdPush(orders,mode),ok=[],bad=[];
+async function hdApply(orders,mode,who,split){
+  var res=await hdPush(orders,mode,split),ok=[],bad=[],relIds=[];
   res.forEach(function(r){
     if(r.result==='released'||r.result==='held'||r.result==='already'){ok.push(r);
+      S._hdRecent=S._hdRecent||{};S._hdRecent[hdBare(r.order)]=Date.now();
+      if(mode==='release')relIds.push(hdBare(r.order));
       if(r.result!=='already'){
         S._hdLog=S._hdLog||[];S._hdLog.unshift({at:new Date().toISOString(),order:r.order,mode:mode,who:who});S._hdLog=S._hdLog.slice(0,40);
         if(who==='auto')hdNotify('Order #'+r.order+(mode==='release'?' was taken off hold automatically: every item is in stock or buildable':' was put on hold automatically: not enough in stock or buildable'));
       }}
     else if(r.result!=='deferred'){bad.push(r);if(who==='auto'){S._hdFail=S._hdFail||{};S._hdFail[r.order]=Date.now();}}
   });
+  if(relIds.length){   // released orders are never offered for holding again (one save for the batch)
+    var cfg=hdCfg(),m=Object.assign({},cfg.dec),cut=Date.now()-90*864e5;Object.keys(m).forEach(function(k){if(!m[k]||new Date(m[k].at||0).getTime()<cut)delete m[k];});
+    relIds.forEach(function(n){if(!(m[n]&&m[n].action==='split'))m[n]={action:'released',at:new Date().toISOString(),by:who};});
+    hdSet('hold_desk_decisions',m);
+  }
   try{await refreshSales();}catch(e){}
   return{ok:ok,bad:bad};
 }
@@ -31769,8 +31792,8 @@ async function hdTick(force){
     var rel=cfg.release?plan.release.filter(function(o){return !o.manual&&cool(o);}):[];
     var hld=cfg.hold?plan.hold.concat(plan.review.filter(function(o){return o.willHold;})).filter(function(o){return o.auto&&cool(o);}):[];
     var done=0;
-    if(rel.length){var r1=await hdApply(rel.slice(0,10).map(function(o){return o.n;}),'release','auto');done+=r1.ok.filter(function(x){return x.result==='released';}).length;if(r1.ok.length)toast('<span class="ic ic-check"></span>'+r1.ok.length+' order'+(r1.ok.length===1?'':'s')+' taken off hold: everything is in stock or buildable',6000);}
-    if(hld.length){var r2=await hdApply(hld.slice(0,10).map(function(o){return o.n;}),'hold','auto');done+=r2.ok.filter(function(x){return x.result==='held';}).length;hld.slice(0,10).forEach(function(o){if(o.willHold&&r2.ok.some(function(x){return x.order===o.n&&x.result==='held';}))hdNotify('Order #'+o.n+' needs a review: '+o.okN+' of '+o.total+' items are available, held for your decision (split-ship?)');});}
+    if(rel.length){var r1=await hdApply(rel.slice(0,20).map(function(o){return o.n;}),'release','auto');done+=r1.ok.filter(function(x){return x.result==='released';}).length;if(r1.ok.length)toast('<span class="ic ic-check"></span>'+r1.ok.length+' order'+(r1.ok.length===1?'':'s')+' taken off hold: everything is in stock or buildable',6000);}
+    if(hld.length){var r2=await hdApply(hld.slice(0,20).map(function(o){return o.n;}),'hold','auto');done+=r2.ok.filter(function(x){return x.result==='held';}).length;hld.slice(0,20).forEach(function(o){if(o.willHold&&r2.ok.some(function(x){return x.order===o.n&&x.result==='held';}))hdNotify('Order #'+o.n+' needs a review: '+o.okN+' of '+o.total+' items are available, held for your decision (split-ship?)');});}
     if(done){if(!isUserActivelyWorking())render();else S._rtPending=true;}
   }catch(e){console.warn('[hold desk]',e&&e.message);}
   finally{S._hdBusy=false;}
@@ -31788,26 +31811,43 @@ function hdToggle(which,on){
   render();if(on)setTimeout(function(){hdTick(true);},200);
 }
 async function hdAct(n,what){
-  var msg={release:'Take order #'+n+' off hold in ShipStation?',hold:'Put order #'+n+' on hold in ShipStation?',split:'Take order #'+n+' off hold so the items that are available can ship now (the rest follows as a split shipment)?',wait:'Keep order #'+n+' on hold until everything is available?'}[what];
+  var msg={release:'Take order #'+n+' off hold in ShipStation?',hold:'Put order #'+n+' on hold in ShipStation?',split:'Take order #'+n+' off hold so the items that are available can ship now? The ERP will list what to ship and what to hold back, and tag it "Split Ship" in ShipStation. You split the order there; the rest follows as a split shipment.',wait:'Keep order #'+n+' on hold until everything is available?'}[what];
   if(!confirm(msg))return;
   var by=(S.currentUserEmail||S.currentUserId||'staff');
   if(what==='wait'){hdRemember('dec',n,{action:'wait',at:new Date().toISOString(),by:by});toast('Order #'+n+' stays on hold until every item is available',3500);render();return;}
   var mode=(what==='hold')?'hold':'release';
-  toast('Asking ShipStation…',2000);
-  var r=await hdApply([n],mode,'manual');
+  if(S._hdBusy){toast('The Hold Desk is working: try again in a moment',3000);return;}
+  S._hdBusy=true;toast('Asking ShipStation…',2000);
+  var po=what==='split'?hdPlan().review.concat(hdPlan().release).filter(function(o){return o.n===n;})[0]:null;   // what ships and what is held back, worked out BEFORE the order changes
+  var r;try{r=await hdApply([n],mode,'manual',what==='split');}finally{S._hdBusy=false;}
   if(r.bad.length){toast('ShipStation: '+(r.bad[0].why||r.bad[0].result),7000);return;}
   if(what==='hold')hdRemember('manual',n,{at:new Date().toISOString(),by:by});
   else{hdRemember('dec',n,{action:what==='split'?'split':'released',at:new Date().toISOString(),by:by});var cfg=hdCfg();if(cfg.manual[n]){var m=Object.assign({},cfg.manual);delete m[n];hdSet('hold_desk_manual',m);}}
-  toast('<span class="ic ic-check"></span>Order #'+n+(mode==='hold'?' is on hold in ShipStation':' is released in ShipStation'),4000);
+  var ex='';
+  if(what==='split'&&po){
+    var nm=function(x){return (dispSku(x.pn)||x.pn)+' \u00d7'+x.qty;},shipL=po.res.filter(function(x){return x.ok;}).map(nm),holdL=po.res.filter(function(x){return !x.ok;}).map(nm);
+    var tg=(r.ok[0]&&r.ok[0].tag)||'';
+    ex='<br>SHIP NOW: '+escHtml(shipL.join(', ')||'nothing')+'<br>HOLD BACK: '+escHtml(holdL.join(', ')||'nothing')+(tg==='tagged'?'<br>Tagged "Split Ship" in ShipStation':tg==='no-tag'?'<br>Create a tag named "Split Ship" in ShipStation and it will be added automatically next time':'');
+  }
+  toast('<span class="ic ic-check"></span>Order #'+n+(mode==='hold'?' is on hold in ShipStation':' is released in ShipStation')+ex,what==='split'?15000:4000);
   render();
 }
 async function hdActAll(which){
   var p=hdPlan(),list=(which==='release'?p.release.filter(function(o){return !o.manual;}):p.hold).map(function(o){return o.n;});
   if(!list.length)return;
   if(!confirm((which==='release'?'Take ':'Put ')+list.length+' order'+(list.length===1?'':'s')+(which==='release'?' off hold':' on hold')+' in ShipStation?'))return;
-  toast('Asking ShipStation…',2000);
-  var r=await hdApply(list.slice(0,10),which==='release'?'release':'hold','manual');
-  if(r.bad.length)toast(r.bad.length+' could not be changed: '+(r.bad[0].why||r.bad[0].result),7000);else toast('<span class="ic ic-check"></span>'+r.ok.length+' updated'+(list.length>10?' (first 10; press again for the rest)':''),4000);
+  if(S._hdBusy){toast('The Hold Desk is working: try again in a moment',3000);return;}
+  S._hdBusy=true;
+  try{
+    var okN=0,badN=0,why='';
+    for(var i=0;i<list.length;i+=10){
+      toast('Asking ShipStation… '+Math.min(i+10,list.length)+' of '+list.length,2500);
+      var r=await hdApply(list.slice(i,i+10),which==='release'?'release':'hold','manual');
+      okN+=r.ok.length;badN+=r.bad.length;if(r.bad.length&&!why)why=r.bad[0].why||r.bad[0].result;
+      if(r.bad.some(function(x){return x.result==='busy';}))break;   // ShipStation asked us to slow down: stop, the rest stay in the list
+    }
+    toast(badN?(okN+' updated, '+badN+' could not be changed: '+why+' (press again for the rest)'):'<span class="ic ic-check"></span>'+okN+' updated',badN?8000:4000);
+  }finally{S._hdBusy=false;}
   render();
 }
 window.hdToggle=hdToggle;window.hdAct=hdAct;window.hdActAll=hdActAll;
@@ -35231,7 +35271,7 @@ window.renderDataGapsPanel=renderDataGapsPanel;window.dataGapRows=dataGapRows;
 // version ships, so a missed redeploy shows up instead of hiding.
 // ===================================================================================================
 var EDGE_EXPECTED_BUILD='v23.79';
-var EDGE_EXPECTED={'shopify-orders':'v23.88','shipstation-ship':'v23.116','ops-cron':'v1.5','flagged-orders':'v1.1','customs-sync':'v1.0','customs-fill':'v1.6','po-email':'v1.3'}; // per function: each is redeployed only when it changes
+var EDGE_EXPECTED={'shopify-orders':'v23.88','shipstation-ship':'v23.118','ops-cron':'v1.5','flagged-orders':'v1.1','customs-sync':'v1.0','customs-fill':'v1.6','po-email':'v1.3'}; // per function: each is redeployed only when it changes
 async function checkEdgeVersions(){
   S._edgeVers={checking:true};render();
   var out={};
