@@ -711,7 +711,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.219';
+const TGK_ERP_VERSION = 'v23.220';
 const TGK_ERP_BUILD_DATE = '2026-11-18';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -1977,6 +1977,9 @@ try{if(await kitsLoad()){kitsRealtimeSetup();if(!Object.keys(kitMap()).length&&k
     else{S._shipmentErrorsErr=null;}
     S.shipmentErrors=shipmentErrors.data||[];
     S.corrections=corrections.data||[];
+    // [v23.220] Only the newest 1000 corrections are loaded above, and a busy few days of shipment deductions pushes a box log out of that window: the order then came back on the "Shipping Box Log Pending" list after it had been logged.
+    // The box logs themselves (a small set) are read on their own, for 30 days, and hasBoxLog() looks at both.
+    try{var _bl=await db.from('inv_corrections').select('reason,created_at').eq('source','pack').ilike('reason','Shipping box%').gte('created_at',new Date(Date.now()-30*864e5).toISOString()).limit(5000);if(!_bl.error)S._boxLogRows=_bl.data||[];}catch(_be){}
     S.cycleCounts=cycleCounts.data||[];
     S.poLines={};
     (poLinesAll.data||[]).forEach(l=>{if(!S.poLines[l.po_id])S.poLines[l.po_id]=[];S.poLines[l.po_id].push(l);});
@@ -6846,8 +6849,8 @@ function renderSaleDetail(s){
 function hasBoxLog(orderNum){
  // (v23.93) exact order number: a plain text search made #1100 read as logged once #11001 was
  var key='order '+String(orderNum);
- return S.corrections.some(function(c){
- if(c.source!=='pack')return false;
+ return S.corrections.concat(S._boxLogRows||[]).some(function(c){
+ if(c.source&&c.source!=='pack')return false;
  var r=c.reason||'';if(r.indexOf('Shipping box')===-1)return false;
  var i=r.indexOf(key);
  while(i!==-1){var nx=r.charAt(i+key.length);if(!nx||!/[0-9A-Za-z]/.test(nx))return true;i=r.indexOf(key,i+1);}
@@ -7379,6 +7382,7 @@ async function deductShippingBox(pn,orderNum){
   var newQty=await adjustStock('part',part,-1,{reason:_reason,source:'pack',skipSync:true});
   if(newQty===null){return;}
   if(adjustStock.lastCorrection)S.corrections=[adjustStock.lastCorrection,...S.corrections];
+  S._boxLogRows=(S._boxLogRows||[]).concat([{reason:_reason}]);
   logAction('Shipping box '+pn+' deducted for order '+orderNum+_matchNote,'parts',pn,{total_unpckgd:prev},{total_unpckgd:newQty}).catch(function(){});
   if(S._shpBoxMatchCtx)delete S._shpBoxMatchCtx[orderNum];
   document.getElementById('shpbox-ov')?.remove();
@@ -7393,6 +7397,7 @@ async function skipShippingBox(orderNum,_quiet){
   var _lines=S.sales.filter(function(s){return(s.order_number||s.id)===orderNum;});
   var _pn=(_lines.length&&_lines[0].pn)||null;
   S.corrections=[{pn:_pn,previous_qty:0,new_qty:0,adjustment:0,reason:_reason,source:'pack',created_at:new Date().toISOString()},...S.corrections];
+  S._boxLogRows=(S._boxLogRows||[]).concat([{reason:_reason}]);
   if(S._shpBoxMatchCtx)delete S._shpBoxMatchCtx[orderNum];
   if(!_quiet){
  document.getElementById('shpbox-ov')?.remove();
@@ -7422,6 +7427,7 @@ async function skipAllPendingBoxes(){
       source:'pack',user_email:S.currentUser||null,created_at:now};
   });
   S.corrections=[...entries,...S.corrections];
+  S._boxLogRows=(S._boxLogRows||[]).concat(entries.map(function(e){return {reason:e.reason};}));
   toast('<span class="ic ic-check"></span>'+pending.length+' order'+(pending.length!==1?'s':'')+' marked — no outer boxes needed');
   render();
   try{await db.from('inv_corrections').insert(entries);}catch(e){console.warn('[skipAllPendingBoxes]',e);}
