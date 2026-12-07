@@ -711,7 +711,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.218';
+const TGK_ERP_VERSION = 'v23.219';
 const TGK_ERP_BUILD_DATE = '2026-11-18';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -8418,7 +8418,7 @@ async function submitDropShipAll(orderNum){
     const leadSale=lines[0];
     pushDropshipFulfillment(orderNum,leadSale?.shopify_order_id,shippedItems,tracking,carrier).then(function(r){
       if(leadSale?.shopify_order_id&&!(r.shopify&&r.shopify.ok))toast('⚠ Shopify fulfillment failed for order '+orderNum+' — check manually',6000);
-      if(!(r.shipstation&&r.shipstation.ok))toast('⚠ ShipStation record failed for #'+orderNum+' — check manually',6000);
+      if(!(r.shipstation&&r.shipstation.ok))toast('⚠ ShipStation record failed for #'+String(orderNum).replace(/^#+/,'')+(r.shipstation&&r.shipstation.error?' ('+r.shipstation.error+')':'')+' — check manually',6000);
     });
   }
 }
@@ -8450,7 +8450,7 @@ async function submitDropShipment(saleId,pn,qty){
   if(tracking){
     pushDropshipFulfillment(sale?.order_number,sale?.shopify_order_id,[{pn:pn,qty:qty}],tracking,carrier).then(function(r){
       if(sale?.shopify_order_id&&!(r.shopify&&r.shopify.ok))toast('⚠ Shopify fulfillment failed for '+dispSku(pn)+' — check manually',6000);
-      if(!(r.shipstation&&r.shipstation.ok))toast('⚠ ShipStation record failed for #'+(sale?.order_number||'')+' — check manually',6000);
+      if(!(r.shipstation&&r.shipstation.ok))toast('⚠ ShipStation record failed for #'+String(sale?.order_number||'').replace(/^#+/,'')+(r.shipstation&&r.shipstation.error?' ('+r.shipstation.error+')':'')+' — check manually',6000);
     });
   }
 }
@@ -15261,7 +15261,7 @@ async function voidSweep(): Promise&lt;any&gt; {
 // [v23.77 #1] Who may call this function's ACTIONS (webhooks are separate and never gated). Mode comes from
 // the EDGE_AUTH_MODE secret: 'log' (default - allow, but record every call without an ERP login in error_log
 // so you can see which tool still needs updating), 'enforce' (refuse them), 'off'.
-const EDGE_BUILD = 'v23.120'
+const EDGE_BUILD = 'v23.121'
 const _gateLogged: Record&lt;string, number&gt; = {}
 async function authGate(req: Request, fn: string, action: string): Promise&lt;Response | null&gt; {
   const mode = (Deno.env.get('EDGE_AUTH_MODE') || 'log').toLowerCase()
@@ -15698,6 +15698,41 @@ async function handleRequest(req: Request): Promise&lt;Response&gt; {
       if (did &amp;&amp; _lastDeduct === 'deducted') deducted++
     }
     return json({ synced, skipped, notFound, applied, deducted, pages: totalPages, fulfillments: _fulCount, message: 'Synced ' + synced + ' shipments, applied ' + applied + ' line updates, deducted ' + deducted + ' line(s)' })
+  }
+  if (body.action === 'mark_shipped') {
+    // [v23.121] DROP-SHIP: the ERP has the vendor's tracking number; this records the shipment on the order in ShipStation (marks it shipped, with that tracking) so it leaves Awaiting Shipment.
+    // The ERP asked for this action for drop-ships but nothing here answered it, so ShipStation was never updated. Neither the customer nor the sales channel is notified from here (the ERP already fulfils Shopify).
+    if (!Deno.env.get('SS_KEY')) return json({ ok: false, error: 'SS_KEY or SS_SECRET not set' }, 400)
+    const num = stripHash(String(body.orderNumber == null ? '' : body.orderNumber).trim()).replace(/^#+/, '').trim()
+    const tracking = String(body.trackingNumber || '').trim()
+    if (!num || !tracking) return json({ ok: false, error: 'Order number and tracking number are required' }, 400)
+    const hdr = { Authorization: 'Basic ' + ssAuth(), 'Content-Type': 'application/json' }
+    let found: any[] = []
+    for (const q of [num, '#' + num]) {   // ShipStation keeps a Shopify order's number with or without the #
+      const r = await fetch('https://ssapi.shipstation.com/orders?orderNumber=' + encodeURIComponent(q) + '&amp;pageSize=50', { headers: hdr })
+      if (r.status === 429) return json({ ok: false, error: 'ShipStation is busy, try again in a minute' }, 429)
+      if (!r.ok) return json({ ok: false, error: 'ShipStation answered ' + r.status + ' looking up the order' }, 502)
+      const j = await r.json()
+      found = (j.orders || []).filter((o: any) =&gt; stripHash(String(o.orderNumber || '')).replace(/^#+/, '') === num &amp;&amp; String(o.orderStatus) !== 'cancelled')
+      if (found.length) break
+    }
+    if (!found.length) return json({ ok: false, error: 'No order ' + num + ' in ShipStation' }, 404)
+    const open = found.filter((o: any) =&gt; String(o.orderStatus) !== 'shipped')
+    if (!open.length) return json({ ok: true, already: true, orderId: found[0].orderId, message: 'Order ' + num + ' is already shipped in ShipStation' })
+    const want = String(body.carrier || '').trim().toLowerCase()
+    const codes = want === 'usps' ? ['stamps_com', 'usps', 'other'] : want === 'ups' ? ['ups', 'ups_walleted', 'other'] : want === 'fedex' ? ['fedex', 'fedex_walleted', 'other'] : want === 'dhl' ? ['dhl_express', 'dhl_express_worldwide', 'other'] : ['other']
+    const done: any[] = [], errs: string[] = []
+    for (const o of open) {
+      let ok = false
+      for (const code of codes) {
+        const r = await fetch('https://ssapi.shipstation.com/orders/markasshipped', { method: 'POST', headers: hdr, body: JSON.stringify({ orderId: o.orderId, carrierCode: code, shipDate: new Date().toISOString().slice(0, 10), trackingNumber: tracking, notifyCustomer: false, notifySalesChannel: false }) })
+        if (r.ok) { ok = true; done.push({ orderId: o.orderId, carrierCode: code }); break }
+        if (r.status === 429) { errs.push('ShipStation is busy'); break }
+        errs.push(code + ': ' + r.status + ' ' + (await r.text()).slice(0, 160))
+      }
+      if (!ok) errs.push('order ' + o.orderId + ' not marked shipped')
+    }
+    return json({ ok: done.length === open.length, shipped: done, errors: errs.length ? errs : undefined, message: done.length ? 'Marked shipped in ShipStation with tracking ' + tracking : undefined }, done.length ? 200 : 502)
   }
   if (body.action === 'order_status') {
     // [v23.112] up to 12 orders per call, one lookup each (ShipStation allows about 40 calls a minute); the caller asks again for the rest
@@ -34818,7 +34853,7 @@ async function submitDropShipGroup(orderNum,vendorKey,status){
     const leadSale=lines[0];
     pushDropshipFulfillment(orderNum,leadSale?.shopify_order_id,shippedItems,tracking,carrier).then(function(r){
       if(leadSale?.shopify_order_id&&!(r.shopify&&r.shopify.ok))toast('\u26a0 Shopify fulfillment failed for order '+orderNum+' \u2014 check manually',6000);
-      if(!(r.shipstation&&r.shipstation.ok))toast('\u26a0 ShipStation record failed for #'+orderNum+' \u2014 check manually',6000);
+      if(!(r.shipstation&&r.shipstation.ok))toast('\u26a0 ShipStation record failed for #'+String(orderNum).replace(/^#+/,'')+(r.shipstation&&r.shipstation.error?' ('+r.shipstation.error+')':'')+' \u2014 check manually',6000);
     });
   }
 }
@@ -35412,7 +35447,7 @@ window.renderDataGapsPanel=renderDataGapsPanel;window.dataGapRows=dataGapRows;
 // version ships, so a missed redeploy shows up instead of hiding.
 // ===================================================================================================
 var EDGE_EXPECTED_BUILD='v23.79';
-var EDGE_EXPECTED={'shopify-orders':'v23.88','shipstation-ship':'v23.120','ops-cron':'v1.5','flagged-orders':'v1.1','customs-sync':'v1.0','customs-fill':'v1.6','po-email':'v1.3'}; // per function: each is redeployed only when it changes
+var EDGE_EXPECTED={'shopify-orders':'v23.88','shipstation-ship':'v23.121','ops-cron':'v1.5','flagged-orders':'v1.1','customs-sync':'v1.0','customs-fill':'v1.6','po-email':'v1.3'}; // per function: each is redeployed only when it changes
 async function checkEdgeVersions(){
   S._edgeVers={checking:true};render();
   var out={};
