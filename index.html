@@ -711,7 +711,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.216';
+const TGK_ERP_VERSION = 'v23.217';
 const TGK_ERP_BUILD_DATE = '2026-11-18';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -3014,7 +3014,7 @@ function cascadeShopifySync(childPn,_seen){
       // a genuine finished good: re-check it once, if it has no stock of its own
       if(!seen['S:'+parentPn]){
         seen['S:'+parentPn]=1;
-        if((Number(parent.total_on_hand)||0)<=0)syncShopifyTemplate(parentPn,parent.total_on_hand||0);   // (v23.86) only a finished good with nothing on hand can change state when a component's stock changes
+        if((Number(parent.total_on_hand)||0)-backorderReserved(parentPn)<=0)syncShopifyTemplate(parentPn,parent.total_on_hand||0);   // (v23.86) only a finished good with nothing on hand can change state when a component's stock changes
       }
     }
     cascadeShopifySync(parentPn,seen); // keep climbing: sub-assemblies and hardware packs are not products, and bundles may contain this finished good
@@ -3024,12 +3024,20 @@ function cascadeShopifySync(childPn,_seen){
 //  1. A SKU with stock on hand is NEVER on backorder, whatever the open orders say.
 //  2. A SKU with none on hand is NOT on backorder if it can be built from its raw components. Packaging and supplies never count (a box can always be found).
 //  3. Only a SKU with nothing on hand that cannot be built is on backorder. A manual hold (force_backorder) is the one deliberate exception.
-// Open orders no longer reduce availability: the old "on hand minus open orders" test put SKUs that had stock, or could be built, on backorder.
-function decideBackorder(forced,onHand,hasBOM,maxBuild){
+// [v23.217] RESERVED STOCK COUNTS AGAIN, but never at the cost of something that can still be built: left to sell = on hand less what open orders have reserved; at 0 the item is on backorder unless one more can be built after the units the orders still owe.
+function decideBackorder(forced,onHand,hasBOM,maxBuild,reserved){
  if(forced)return true;
- if((Number(onHand)||0)>0)return false;
- return !(hasBOM&&maxBuild>=1);
+ var oh=Number(onHand)||0,rs=Math.max(0,Number(reserved)||0);
+ if(oh-rs>0)return false;                 // something is left to sell
+ var owed=Math.max(0,rs-oh);               // units the open orders still need beyond the shelf: they use up builds first
+ return !(hasBOM&&maxBuild>=owed+1);       // backorder unless one more can still be built after those
 }
+// [v23.217] Units on the shelf that open orders have already claimed (the stock reservation's own number). Off when the setting backorder_net_open_orders is switched off.
+function backorderReserved(pn){
+ if(S.settings&&S.settings.backorder_net_open_orders===false)return 0;
+ try{var k=(_canonItem(pn)||{}).pn||pn,A=stockAlloc(),i=A.bySku[k];return i&&i.demand?i.demand:0;}catch(e){return 0;}
+}
+window.backorderReserved=backorderReserved;
 function syncShopifyTemplate(pn,newOh){
   if(!pn||!S.shopify||!S.shopify.store)return; // key now lives in edge function secrets
   if(S.settings.shopify_backorder_sync_enabled===false){console.log('[Shopify template] sync disabled — skipped for',pn);return;}
@@ -3059,10 +3067,12 @@ function syncShopifyTemplate(pn,newOh){
     isBackorder=true;
     console.log('[Shopify backorder] '+pn+' FORCED on backorder by manual override');
   }
-  else if((Number(newOh)||0)<=0){
- var b=buildabilityForBackorder(canonPn);
- isBackorder=decideBackorder(false,newOh,b.hasBOM,b.maxBuild);
- if(!b.hasBOM)console.warn('[Shopify backorder] '+pn+' has no BOM -- flagging as backorder (cannot verify buildability)');
+  else{
+ var _rs=backorderReserved(canonPn),b={hasBOM:false,maxBuild:0};
+ if((Number(newOh)||0)-_rs<=0)b=buildabilityForBackorder(canonPn);   // only an item with nothing left to sell needs its buildability looked at
+ isBackorder=decideBackorder(false,newOh,b.hasBOM,b.maxBuild,_rs);
+ if(isBackorder&&!b.hasBOM)console.warn('[Shopify backorder] '+pn+' has no BOM -- flagging as backorder (cannot verify buildability)');
+ console.log('[Shopify backorder] '+pn+': onHand='+newOh+' reserved='+_rs+' maxBuild='+b.maxBuild+' -> '+(isBackorder?'backorder':'in stock'));
  }
   const template=isBackorder?(S.settings.shopify_backorder_template||'backorder'):'';
   console.log('[Shopify template] '+pn+': newOh='+newOh+' -> template='+(template||'(revert to normal)'));
@@ -14194,7 +14204,10 @@ async function openDemandFor(canonPn: string, newSku?: string | null): Promise&l
   if (!(await netBackorderEnabled())) return 0
   const keys = [...new Set([canonPn, newSku || ''].map((x) =&gt; String(x || '').trim()).filter(Boolean))]
   if (!keys.length) return 0
-  const st = 'fulfillment_status.is.null,fulfillment_status.in.(Open,Packed,Partial,partial,"On Hold")'
+  // the ERP's stock reservation: Open, Packed and the rest of a Partial order always reserve; an On Hold order only when the setting says held orders reserve too
+  let holdsReserve = false
+  try { const { data: hr } = await db.from('settings').select('value').eq('key', 'alloc_holds_reserve').limit(1); const hv = hr?.[0]?.value; holdsReserve = hv === true || hv === 'true' } catch (_) { /* default off */ }
+  const st = 'fulfillment_status.is.null,fulfillment_status.in.(Open,Packed,Partial,partial' + (holdsReserve ? ',"On Hold"' : '') + ')'
   let { data, error } = await db.from('sales').select('qty,qty_shipped,fulfillment_status').in('pn', keys).or(st).limit(20000)
   if (error) ({ data, error } = await db.from('sales').select('qty,fulfillment_status').in('pn', keys).or(st).limit(20000))
   if (error) return 0
@@ -14760,11 +14773,15 @@ function isManagedBackorderTemplate(templateSuffix: string | null | undefined): 
 //   1. A SKU with stock on hand is NEVER on backorder, whatever the open orders say.
 //   2. A SKU with none on hand is NOT on backorder if it can be built from its raw components. Packaging and supplies never count (a box can always be found).
 //   3. Only a SKU with nothing on hand that cannot be built is on backorder. A manual hold (force_backorder) is the one deliberate exception.
-// Open orders no longer reduce availability: the old "on hand minus open orders" test put SKUs that had stock, or could be built, on backorder.
-function decideBackorder(forced: boolean, onHand: number, hasBOM: boolean, maxBuild: number): boolean {
+// [v23.119 supersedes the note below] open orders DO reserve stock again, but an item that can still be built is never backordered just because its shelf stock is spoken for (see decideBackorder).
+// [v23.119] RESERVED STOCK COUNTS: what open orders have already claimed is not for sale. On hand less reserved is what is left to sell; when that reaches 0 the item is on backorder UNLESS it can still be built: after the units
+// the open orders still need beyond the shelf (reserved - onHand, if any), can one more be built? Same rule in the ERP's decideBackorder().
+function decideBackorder(forced: boolean, onHand: number, hasBOM: boolean, maxBuild: number, reserved: number = 0): boolean {
   if (forced) return true
-  if ((Number(onHand) || 0) &gt; 0) return false
-  return !(hasBOM &amp;&amp; maxBuild &gt;= 1)
+  const oh = Number(onHand) || 0, rs = Math.max(0, Number(reserved) || 0)
+  if (oh - rs &gt; 0) return false
+  const owed = Math.max(0, rs - oh)
+  return !(hasBOM &amp;&amp; maxBuild &gt;= owed + 1)
 }
 async function syncShopifyBackorder(pn: string, newOh: number, trigger: string = 'shipstation_webhook', opts: { onlyIfChanged?: boolean } = {}): Promise&lt;void&gt; {
   _lastSync = 'skipped'
@@ -14802,17 +14819,20 @@ async function syncShopifyBackorder(pn: string, newOh: number, trigger: string =
   if (forcedBO) {
     template = Deno.env.get('SHOPIFY_BACKORDER_TEMPLATE') || 'backorder'
     console.log('[SS-&gt;Shopify]', pn, 'FORCED on backorder by manual override')
-  } else if ((Number(newOh) || 0) &lt;= 0) {
-    // [v23.86] Nothing on hand: it is on backorder only if it cannot be built from its raw components (packaging never counts).
-    // Anything on hand is never backordered, whatever the open orders; open orders no longer reduce availability.
-    const { hasBOM, maxBuild } = await bomMaxBuild(canonPn)
-    if (decideBackorder(false, newOh, hasBOM, maxBuild)) {
+  } else {
+    // [v23.119] Left to sell = on hand less what open orders have reserved. While that is above 0 it is in stock. At 0 it is on backorder unless one more can still be built from its raw components
+    // (packaging never counts, a manual hold always wins).
+    const reserved = await openDemandFor(canonPn, eligItem?.new_sku)
+    const oh0 = Number(newOh) || 0
+    let hasBOM = false, maxBuild = 0
+    if (oh0 - reserved &lt;= 0) ({ hasBOM, maxBuild } = await bomMaxBuild(canonPn))
+    if (decideBackorder(false, newOh, hasBOM, maxBuild, reserved)) {
       template = Deno.env.get('SHOPIFY_BACKORDER_TEMPLATE') || 'backorder'
       const { data: rdRow } = await db.from('settings').select('value').eq('key', 'shopify_restock_days').limit(1)
       const rdDays = Number(rdRow?.[0]?.value) || 30
       ssRestock = new Date(Date.now() + rdDays * 86400000).toISOString().slice(0, 10)
     }
-    console.log('[SS-&gt;Shopify]', pn, 'newOh='+newOh, 'hasBOM='+hasBOM, 'maxBuild='+maxBuild, '-&gt;', template || '(in stock)', ssRestock ? 'restock:'+ssRestock : '')
+    console.log('[SS-&gt;Shopify]', pn, 'newOh='+newOh, 'reserved='+reserved, 'hasBOM='+hasBOM, 'maxBuild='+maxBuild, '-&gt;', template || '(in stock)', ssRestock ? 'restock:'+ssRestock : '')
   }
   try {
     const isBO = template !== ''
@@ -14906,7 +14926,7 @@ async function cascadeShopifyBackorder(childPn: string, seen: Set&lt;string&gt; 
   for (const parent of (parents || [])) {
     if (isEligibleForBackorderSync(parent) &amp;&amp; !seen.has('S:' + parent.pn)) {
       seen.add('S:' + parent.pn)
-      if ((Number(parent.total_on_hand) || 0) &lt;= 0) await syncShopifyBackorder(parent.pn, parent.total_on_hand || 0)   // [v23.86] only a finished good with nothing on hand can change state when a component's stock changes
+      if ((Number(parent.total_on_hand) || 0) - (await openDemandFor(parent.pn, (parent as any).new_sku)) &lt;= 0) await syncShopifyBackorder(parent.pn, parent.total_on_hand || 0)   // [v23.86] only a finished good with nothing on hand can change state when a component's stock changes
     }
     await cascadeShopifyBackorder(parent.pn, seen)
   }
@@ -15015,6 +15035,13 @@ async function backorderAudit(limit: number): Promise&lt;any&gt; {
   try {
     const { data: zero } = await db.from('assemblies').select('pn,new_sku,discontinued,stage,is_subassembly,category,total_on_hand').lte('total_on_hand', 0).limit(5000)
     for (const r of (zero || []) as any[]) { if (isEligibleForBackorderSync(r)) cand.add(r.pn) }
+    // [v23.119] and every finished good whose open orders have reserved all of what is on the shelf
+    const { data: openRows } = await db.from('sales').select('pn').or('fulfillment_status.is.null,fulfillment_status.in.(Open,Packed,Partial,partial)').limit(20000)
+    const openPns = [...new Set((openRows || []).map((r: any) =&gt; String(r.pn || '')).filter(Boolean))]
+    for (let i = 0; i &lt; openPns.length; i += 200) {
+      const { data: fg } = await db.from('assemblies').select('pn,new_sku,discontinued,stage,is_subassembly,category,total_on_hand').or('pn.in.(' + openPns.slice(i, i + 200).map((x) =&gt; '"' + x.replace(/"/g, '') + '"').join(',') + '),new_sku.in.(' + openPns.slice(i, i + 200).map((x) =&gt; '"' + x.replace(/"/g, '') + '"').join(',') + ')')
+      for (const r of (fg || []) as any[]) { if (isEligibleForBackorderSync(r)) cand.add(r.pn) }
+    }
   } catch (e) { console.warn('[SS] backorder_audit: zero-stock lookup failed', e) }
   const list = [...cand].sort()
   out.candidates = list.length
@@ -15134,7 +15161,7 @@ async function voidSweep(): Promise&lt;any&gt; {
 // [v23.77 #1] Who may call this function's ACTIONS (webhooks are separate and never gated). Mode comes from
 // the EDGE_AUTH_MODE secret: 'log' (default - allow, but record every call without an ERP login in error_log
 // so you can see which tool still needs updating), 'enforce' (refuse them), 'off'.
-const EDGE_BUILD = 'v23.118'
+const EDGE_BUILD = 'v23.119'
 const _gateLogged: Record&lt;string, number&gt; = {}
 async function authGate(req: Request, fn: string, action: string): Promise&lt;Response | null&gt; {
   const mode = (Deno.env.get('EDGE_AUTH_MODE') || 'log').toLowerCase()
@@ -17322,7 +17349,7 @@ async function bulkSyncShopifyBackorder(){
     if(done>0)await new Promise(function(res){setTimeout(res,120);}); // pace: each SKU now does several Shopify calls
     const b=buildabilityForBackorder(a.pn);
     const oh=a.total_on_hand||0;
-    let isBackorder=decideBackorder(!!a.force_backorder,oh,b.hasBOM,b.maxBuild);
+    let isBackorder=decideBackorder(!!a.force_backorder,oh,b.hasBOM,b.maxBuild,backorderReserved(a.pn));
     const template=isBackorder?(S.settings.shopify_backorder_template||'backorder'):'';
     // Keep the original restock date if this item is already backordered, rather than pushing it
     // 30 days further out every time the bulk sync happens to run — otherwise the countdown would
@@ -31577,13 +31604,14 @@ function stockAlloc(fresh){
   var idx={},bySku={};
   Object.keys(groups).forEach(function(k){
     var cl=groups[k],a=findAsm(k),p=a?null:_findPart(k),raw=a?(Number(a.total_on_hand)||0):(p?(Number(p.total_unpckgd)||0):null);
-    var info={pn:k,raw:raw,oh:raw===null?null:Math.max(0,raw),reserved:0,free:0,isAsm:!!a,claims:[]};bySku[k]=info;
+    var info={pn:k,raw:raw,oh:raw===null?null:Math.max(0,raw),reserved:0,free:0,demand:0,isAsm:!!a,claims:[]};bySku[k]=info;
     cl.sort(_allocClaimSort);
     if(raw===null){cl.forEach(function(c){if(!c.gone)idx[c.id]={state:'untracked',need:c.qty,alloc:c.qty,full:true,stock:null,order:c.order,sku:k,heldBy:[],short:0,backorder:0,buildAlloc:0};});return;}
     var avail=info.oh,holders=[],froze=false;
     cl.forEach(function(c){
       if(c.tier>=2&&!froze){info.free=avail;froze=true;}
       var al=Math.min(avail,c.qty);avail-=al;
+      if(!c.gone&&c.tier<=1)info.demand+=c.qty;   // [v23.217] what open orders ask for (packed lines and the open / partial orders, held ones only when they reserve), whether or not the shelf covers it
       if(c.gone){if(al>0)holders.push({order:c.order,gone:true});info.claims.push({tier:-1,date:c.date,order:c.order,id:String(c.id),alloc:al,rec:null});return;}
       var heldBy=[];
       if(al<c.qty)holders.forEach(function(h){if(!h.gone&&h.order!==c.order&&heldBy.indexOf(h.order)<0)heldBy.push(h.order);});
@@ -35282,7 +35310,7 @@ window.renderDataGapsPanel=renderDataGapsPanel;window.dataGapRows=dataGapRows;
 // version ships, so a missed redeploy shows up instead of hiding.
 // ===================================================================================================
 var EDGE_EXPECTED_BUILD='v23.79';
-var EDGE_EXPECTED={'shopify-orders':'v23.88','shipstation-ship':'v23.118','ops-cron':'v1.5','flagged-orders':'v1.1','customs-sync':'v1.0','customs-fill':'v1.6','po-email':'v1.3'}; // per function: each is redeployed only when it changes
+var EDGE_EXPECTED={'shopify-orders':'v23.88','shipstation-ship':'v23.119','ops-cron':'v1.5','flagged-orders':'v1.1','customs-sync':'v1.0','customs-fill':'v1.6','po-email':'v1.3'}; // per function: each is redeployed only when it changes
 async function checkEdgeVersions(){
   S._edgeVers={checking:true};render();
   var out={};
