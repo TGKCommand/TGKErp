@@ -711,7 +711,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.217';
+const TGK_ERP_VERSION = 'v23.218';
 const TGK_ERP_BUILD_DATE = '2026-11-18';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -3026,12 +3026,39 @@ function cascadeShopifySync(childPn,_seen){
 //  3. Only a SKU with nothing on hand that cannot be built is on backorder. A manual hold (force_backorder) is the one deliberate exception.
 // [v23.217] RESERVED STOCK COUNTS AGAIN, but never at the cost of something that can still be built: left to sell = on hand less what open orders have reserved; at 0 the item is on backorder unless one more can be built after the units the orders still owe.
 function decideBackorder(forced,onHand,hasBOM,maxBuild,reserved){
+ // maxBuild here is what can still be built AFTER every open order has claimed its parts (backorderBuildable / the server's bomMaxBuild with net stock), so one more is simply maxBuild>=1
  if(forced)return true;
  var oh=Number(onHand)||0,rs=Math.max(0,Number(reserved)||0);
  if(oh-rs>0)return false;                 // something is left to sell
- var owed=Math.max(0,rs-oh);               // units the open orders still need beyond the shelf: they use up builds first
- return !(hasBOM&&maxBuild>=owed+1);       // backorder unless one more can still be built after those
+ return !(hasBOM&&maxBuild>=1);           // backorder unless one more can still be built
 }
+// [v23.218] WHAT OPEN ORDERS HAVE CLAIMED, DOWN THE WHOLE BILL OF MATERIALS. An open order for a finished good spoils its parts too: the units it still needs beyond what is built (need less on hand) use up its
+// sub-assemblies and raw parts, and so on down. boNeed(pn) = the open orders on the item itself (the stock reservation's own number: held orders only when they reserve) plus what building every assembly that uses it will take.
+function boNeed(pn,_d){
+ _d=_d||0;if(_d>6)return 0;
+ var A=stockAlloc(),E=bomsEff(),m=S._boNeed;
+ if(!m||m.A!==A||m.E!==E||m.asm!==S.assemblies||Date.now()-m.t>1500)m=S._boNeed={A:A,E:E,asm:S.assemblies,t:Date.now(),memo:{}};
+ var k=(_canonItem(pn)||{}).pn||pn;if(m.memo[k]!==undefined)return m.memo[k];
+ m.memo[k]=0;                                   // a BOM cycle counts nothing twice
+ var i=A.bySku[k],need=(i&&i.demand)||0;
+ _parentsOfItem(k).forEach(function(r){var P=asmByPn(r.parent);if(!P||P.discontinued||isDev(P)||P.pn===k)return;need+=Math.max(0,boNeed(P.pn,_d+1)-(Number(P.total_on_hand)||0))*r.qty;});
+ return m.memo[k]=need;
+}
+window.boNeed=boNeed;
+// the build check for the backorder decision: what can still be built from the parts that are LEFT once everything already sold has claimed its own (so a part the open orders will use up is not available to
+// the next product that shares it). Same packaging / supply rules as buildabilityForBackorder.
+function backorderBuildable(pn){
+ var bom=bomsEff()[pn]||[];
+ if(!bom.length)return buildability(pn);
+ if(!S._partIdx||!S._asmIdx)buildLookupMaps();
+ var pm=S._partIdx,am=S._asmIdx;
+ function inc(i){var cp=pm[i.child_pn];return !isNonRawSupplyItem(i.item_type,(cp&&cp.category),(cp&&cp.description),i.child_pn);}
+ if(!bom.some(inc))return{maxBuild:Infinity,hasBOM:true};
+ if(S.settings&&S.settings.backorder_net_open_orders===false)return buildabilityForBackorder(pn);
+ var mb=_maxBuildShared(pn,pm,am,inc,function(cc,p){return Math.max(0,(p.total_unpckgd||0)-boNeed(cc));},function(cc,sa){return Math.max(0,(sa.total_on_hand||0)-boNeed(cc));});
+ return{maxBuild:mb===Infinity?1:mb,hasBOM:true};
+}
+window.backorderBuildable=backorderBuildable;
 // [v23.217] Units on the shelf that open orders have already claimed (the stock reservation's own number). Off when the setting backorder_net_open_orders is switched off.
 function backorderReserved(pn){
  if(S.settings&&S.settings.backorder_net_open_orders===false)return 0;
@@ -3069,7 +3096,7 @@ function syncShopifyTemplate(pn,newOh){
   }
   else{
  var _rs=backorderReserved(canonPn),b={hasBOM:false,maxBuild:0};
- if((Number(newOh)||0)-_rs<=0)b=buildabilityForBackorder(canonPn);   // only an item with nothing left to sell needs its buildability looked at
+ if((Number(newOh)||0)-_rs<=0)b=backorderBuildable(canonPn);   // only an item with nothing left to sell needs its buildability looked at
  isBackorder=decideBackorder(false,newOh,b.hasBOM,b.maxBuild,_rs);
  if(isBackorder&&!b.hasBOM)console.warn('[Shopify backorder] '+pn+' has no BOM -- flagging as backorder (cannot verify buildability)');
  console.log('[Shopify backorder] '+pn+': onHand='+newOh+' reserved='+_rs+' maxBuild='+b.maxBuild+' -> '+(isBackorder?'backorder':'in stock'));
@@ -14219,6 +14246,54 @@ async function openDemandFor(canonPn: string, newSku?: string | null): Promise&l
   }
   return n
 }
+// [v23.120] WHAT OPEN ORDERS HAVE CLAIMED, DOWN THE WHOLE BILL OF MATERIALS (the ERP's boNeed). An open order for a finished good spoils its parts too: the units it still needs beyond what is built use up its
+// sub-assemblies and raw parts, and so on down. need(pn) = the open orders on the item itself plus what building every assembly that uses it will take. Read once and kept for a few seconds.
+let _needCache: { t: number, need: (pn: string) =&gt; number } | null = null
+async function reservedNeeds(): Promise&lt;(pn: string) =&gt; number&gt; {
+  if (_needCache &amp;&amp; Date.now() - _needCache.t &lt; 5000) return _needCache.need   // short on purpose: an order or a shipment a moment ago must be seen (it is also cleared on every order event and deduction)
+  const direct: Record&lt;string, number&gt; = {}
+  if (await netBackorderEnabled()) {
+    let holdsReserve = false
+    try { const { data: hr } = await db.from('settings').select('value').eq('key', 'alloc_holds_reserve').limit(1); const hv = hr?.[0]?.value; holdsReserve = hv === true || hv === 'true' } catch (_) { /* default off */ }
+    const st = 'fulfillment_status.is.null,fulfillment_status.in.(Open,Packed,Partial,partial' + (holdsReserve ? ',"On Hold"' : '') + ')'
+    let { data: srows, error: serr } = await db.from('sales').select('pn,qty,qty_shipped,fulfillment_status').or(st).limit(20000)
+    if (serr) ({ data: srows } = await db.from('sales').select('pn,qty,fulfillment_status').or(st).limit(20000))
+    const alias = await aliasToCanonical((srows || []).map((r: any) =&gt; String(r.pn || '')))
+    for (const r of (srows || []) as any[]) {
+      const k = alias[r.pn] || r.pn; if (!k) continue
+      const partial = String(r.fulfillment_status || '').toLowerCase() === 'partial'
+      direct[k] = (direct[k] || 0) + Math.max(0, (Number(r.qty) || 1) - (partial ? (Number(r.qty_shipped) || 0) : 0))
+    }
+  }
+  const { data: asms } = await db.from('assemblies').select('pn,total_on_hand,discontinued,stage').limit(10000)
+  const asmMap: Record&lt;string, { oh: number, live: boolean }&gt; = {}
+  for (const a of (asms || []) as any[]) asmMap[a.pn] = { oh: Number(a.total_on_hand) || 0, live: !a.discontinued &amp;&amp; a.stage !== 'dev' }
+  const parentsOf: Record&lt;string, { parent: string, qty: number }[]&gt; = {}
+  const allAsm = Object.keys(asmMap)
+  for (let i = 0; i &lt; allAsm.length; i += 150) {
+    const read = await readBomRows(allAsm.slice(i, i + 150))
+    let rows: any[] = read.rows || []
+    const kid = await aliasToCanonical(rows.map((r: any) =&gt; r.child_pn))
+    rows.forEach((r: any) =&gt; { if (kid[r.child_pn]) r.child_pn = kid[r.child_pn] })
+    if (!read.exploded) rows = expandKitRows(rows, await loadKitMap())
+    for (const r of rows) (parentsOf[r.child_pn] = parentsOf[r.child_pn] || []).push({ parent: r.parent_pn, qty: Number(r.qty) || 1 })
+  }
+  const memo: Record&lt;string, number&gt; = {}
+  const need = (pn: string, d = 0): number =&gt; {
+    if (d &gt; 6) return 0
+    if (pn in memo) return memo[pn]
+    memo[pn] = 0   // a bill-of-materials loop counts nothing twice
+    let n = direct[pn] || 0
+    for (const r of (parentsOf[pn] || [])) {
+      const P = asmMap[r.parent]
+      if (!P || !P.live || r.parent === pn) continue
+      n += Math.max(0, need(r.parent, d + 1) - P.oh) * r.qty
+    }
+    return (memo[pn] = n)
+  }
+  _needCache = { t: Date.now(), need: (pn: string) =&gt; need(pn) }
+  return _needCache.need
+}
 async function onHandOf(pn: string): Promise&lt;{ kind: 'assembly' | 'part', id: string, oh: number, row: any } | null&gt; {
   const { data: a } = await db.from('assemblies').select('id,pn,new_sku,total_on_hand').eq('pn', pn).limit(1)
   if (a?.length) return { kind: 'assembly', id: String(a[0].id), oh: Number(a[0].total_on_hand) || 0, row: a[0] }
@@ -14638,7 +14713,7 @@ async function readBomRows(parents: string[]): Promise&lt;{ rows: any[], explode
   const { data } = await db.from('bom_items').select('parent_pn,child_pn,qty,item_type').in('parent_pn', parents)
   return { rows: data || [], exploded: false }
 }
-async function bomMaxBuild(pn: string): Promise&lt;{ hasBOM: boolean, maxBuild: number }&gt; {
+async function bomMaxBuild(pn: string, netStock?: (pn: string, stock: number) =&gt; number): Promise&lt;{ hasBOM: boolean, maxBuild: number }&gt; {   // netStock (optional): what is left of an item's stock after open orders have claimed theirs
   pn = await canonicalPn(pn) // [v23.96] callers may hand us the Shopify SKU; the bill of materials is keyed by the canonical pn
   const bomOf: Record&lt;string, { child_pn: string, qty: number, item_type: string }[]&gt; = {}
   const childPns = new Set&lt;string&gt;()
@@ -14673,6 +14748,10 @@ async function bomMaxBuild(pn: string): Promise&lt;{ hasBOM: boolean, maxBuild: 
     ;(prows || []).forEach((p: any) =&gt; { partRec[p.pn] = { stock: Number(p.total_unpckgd) || 0, cat: (p.category || '').toLowerCase(), desc: (p.description || '').toLowerCase(), pk: p.is_packaging === true ? true : (p.is_packaging === false ? false : null) } })
     const { data: arows } = await db.from('assemblies').select('pn,total_on_hand').in('pn', allChildren)
     ;(arows || []).forEach((a: any) =&gt; { asmRec[a.pn] = { oh: Number(a.total_on_hand) || 0 } })
+  }
+  if (netStock) {
+    for (const k of Object.keys(partRec)) partRec[k].stock = Math.max(0, netStock(k, partRec[k].stock))
+    for (const k of Object.keys(asmRec)) asmRec[k].oh = Math.max(0, netStock(k, asmRec[k].oh))
   }
   // [FIX] Ported from the ERP's shared isNonRawSupplyItem (index.html) - this used to check only
   // SUPPLY (Shipping/Bulk Pieces) plus a raw substring scan for 'box'/'packaging'/'shipping'
@@ -14774,14 +14853,13 @@ function isManagedBackorderTemplate(templateSuffix: string | null | undefined): 
 //   2. A SKU with none on hand is NOT on backorder if it can be built from its raw components. Packaging and supplies never count (a box can always be found).
 //   3. Only a SKU with nothing on hand that cannot be built is on backorder. A manual hold (force_backorder) is the one deliberate exception.
 // [v23.119 supersedes the note below] open orders DO reserve stock again, but an item that can still be built is never backordered just because its shelf stock is spoken for (see decideBackorder).
-// [v23.119] RESERVED STOCK COUNTS: what open orders have already claimed is not for sale. On hand less reserved is what is left to sell; when that reaches 0 the item is on backorder UNLESS it can still be built: after the units
-// the open orders still need beyond the shelf (reserved - onHand, if any), can one more be built? Same rule in the ERP's decideBackorder().
+// [v23.119] RESERVED STOCK COUNTS: what open orders have already claimed is not for sale. On hand less reserved is what is left to sell; when that reaches 0 the item is on backorder UNLESS one more can still be built.
+// [v23.120] maxBuild is what can be built AFTER every open order has claimed its parts down the whole bill of materials (bomMaxBuild with the net stock below), so "one more" is simply maxBuild &gt;= 1. Same rule in the ERP's decideBackorder().
 function decideBackorder(forced: boolean, onHand: number, hasBOM: boolean, maxBuild: number, reserved: number = 0): boolean {
   if (forced) return true
   const oh = Number(onHand) || 0, rs = Math.max(0, Number(reserved) || 0)
   if (oh - rs &gt; 0) return false
-  const owed = Math.max(0, rs - oh)
-  return !(hasBOM &amp;&amp; maxBuild &gt;= owed + 1)
+  return !(hasBOM &amp;&amp; maxBuild &gt;= 1)
 }
 async function syncShopifyBackorder(pn: string, newOh: number, trigger: string = 'shipstation_webhook', opts: { onlyIfChanged?: boolean } = {}): Promise&lt;void&gt; {
   _lastSync = 'skipped'
@@ -14825,7 +14903,10 @@ async function syncShopifyBackorder(pn: string, newOh: number, trigger: string =
     const reserved = await openDemandFor(canonPn, eligItem?.new_sku)
     const oh0 = Number(newOh) || 0
     let hasBOM = false, maxBuild = 0
-    if (oh0 - reserved &lt;= 0) ({ hasBOM, maxBuild } = await bomMaxBuild(canonPn))
+    if (oh0 - reserved &lt;= 0) {
+      const needOf = await reservedNeeds()   // what is left to build from once every open order has claimed its parts
+      ;({ hasBOM, maxBuild } = await bomMaxBuild(canonPn, (p, stock) =&gt; stock - needOf(p)))
+    }
     if (decideBackorder(false, newOh, hasBOM, maxBuild, reserved)) {
       template = Deno.env.get('SHOPIFY_BACKORDER_TEMPLATE') || 'backorder'
       const { data: rdRow } = await db.from('settings').select('value').eq('key', 'shopify_restock_days').limit(1)
@@ -14905,10 +14986,10 @@ async function syncShopifyBackorder(pn: string, newOh: number, trigger: string =
 // parts changed. Now it keeps climbing through every parent that is not a finished good (sub-assemblies, hardware packs,
 // anything not Shopify-managed) until it reaches the finished goods, and keeps going above a finished good too (bundles).
 // [v23.96] The part is resolved to its canonical item first, and the BOM is searched under every name it may be stored by.
-async function cascadeShopifyBackorder(childPn: string, seen: Set&lt;string&gt; = new Set()): Promise&lt;void&gt; {
+async function cascadeShopifyBackorder(childPn: string, seen: Set&lt;string&gt; = new Set(), opts: { onlyIfChanged?: boolean, cap?: number } = {}): Promise&lt;void&gt; {
   const it = await resolveItem(childPn)
   const canon = it ? it.pn : childPn
-  if (seen.has(canon) || seen.size &gt; 60) return
+  if (seen.has(canon) || seen.size &gt; (opts.cap || 60)) return
   seen.add(canon)
   const keys = [...new Set([childPn, canon, ...(it &amp;&amp; it.new_sku ? [it.new_sku] : [])])]
   let boms: any[] | null = null
@@ -14926,10 +15007,27 @@ async function cascadeShopifyBackorder(childPn: string, seen: Set&lt;string&gt; 
   for (const parent of (parents || [])) {
     if (isEligibleForBackorderSync(parent) &amp;&amp; !seen.has('S:' + parent.pn)) {
       seen.add('S:' + parent.pn)
-      if ((Number(parent.total_on_hand) || 0) - (await openDemandFor(parent.pn, (parent as any).new_sku)) &lt;= 0) await syncShopifyBackorder(parent.pn, parent.total_on_hand || 0)   // [v23.86] only a finished good with nothing on hand can change state when a component's stock changes
+      if ((Number(parent.total_on_hand) || 0) - (await openDemandFor(parent.pn, (parent as any).new_sku)) &lt;= 0) await syncShopifyBackorder(parent.pn, parent.total_on_hand || 0, 'shipstation_webhook', opts.onlyIfChanged ? { onlyIfChanged: true } : {})   // [v23.86] only a finished good with nothing on hand can change state when a component's stock changes
     }
-    await cascadeShopifyBackorder(parent.pn, seen)
+    await cascadeShopifyBackorder(parent.pn, seen, opts)
   }
+}
+
+// [v23.120] An order placed, cancelled or edited changes what is claimed of every part inside the product it is for, so every OTHER product that shares one of those parts may have just gone on (or come off) backorder.
+// Walks down from the product to its parts and sub-assemblies and re-checks everything that uses them; only what actually changed is written to Shopify.
+async function recheckSharedParts(pn: string): Promise&lt;void&gt; {
+  const kids = new Set&lt;string&gt;(); let frontier = [await canonicalPn(pn)]; let depth = 0
+  while (frontier.length &amp;&amp; depth &lt;= 6) {
+    const read = await readBomRows(frontier)
+    let rows: any[] = read.rows || []
+    if (!read.exploded) rows = expandKitRows(rows, await loadKitMap())
+    const alias = await aliasToCanonical(rows.map((r: any) =&gt; r.child_pn))
+    const next: string[] = []
+    for (const r of rows) { const c = alias[r.child_pn] || r.child_pn; if (!kids.has(c)) { kids.add(c); next.push(c) } }
+    frontier = next; depth++
+  }
+  const seen = new Set&lt;string&gt;([await canonicalPn(pn), 'S:' + (await canonicalPn(pn))])
+  for (const c of [...kids].slice(0, 80)) await cascadeShopifyBackorder(c, seen, { onlyIfChanged: true, cap: 400 })
 }
 
 async function deductForShipment(pn: string, qty: number, tracking: string, orderRef: string, lineId?: string): Promise&lt;boolean&gt; {
@@ -14966,7 +15064,8 @@ async function deductForShipment(pn: string, qty: number, tracking: string, orde
         }
         if (row &amp;&amp; row.applied === true) {
           console.log('[SS] Deducted', qty, 'of', pn, 'on', orderRef, '| atomic |', row.kind, 'on_hand:', row.prev_qty, '-&gt;', row.new_qty)
-          _lastDeduct = 'deducted' // stock is down - a Shopify sync error below must not mark this as a failed deduction
+          _needCache = null
+  _lastDeduct = 'deducted' // stock is down - a Shopify sync error below must not mark this as a failed deduction
           if (Number(row.prev_qty) &lt; qty) await logEdgeError('Shipment of ' + qty + ' x ' + pn + ' (' + orderRef + ') was more than the ' + row.prev_qty + ' on hand: stock floored at 0 and ' + (qty - Number(row.prev_qty)) + ' went to backorder. Count this item - it usually means a count error or a build that was never recorded.')
           try { await syncShopifyBackorder(pn, Number(row.new_qty)); if (row.kind === 'part') await cascadeShopifyBackorder(pn) } catch (e) { console.warn('[SS] Shopify sync after deduction failed', e) }
           return true
@@ -15012,6 +15111,7 @@ async function deductForShipment(pn: string, qty: number, tracking: string, orde
   await db.from('inv_corrections').insert({ pn, previous_qty: res.prev, new_qty: res.next, adjustment: -qty, reason, source: 'shipment' })
   console.log('[SS] Deducted', qty, 'of', pn, '(' + kind + ') on', orderRef, '| on_hand:', res.prev, '-&gt;', res.next)
   if (res.prev &lt; qty) await logEdgeError('Shipment of ' + qty + ' x ' + pn + ' (' + orderRef + ') was more than the ' + res.prev + ' on hand: stock floored at 0 and the shortfall went to backorder. Count this item.')
+  _needCache = null
   _lastDeduct = 'deducted' // stock is down - a Shopify sync error below must not mark this as a failed deduction
   try { await syncShopifyBackorder(pn, res.next); if (kind === 'part') await cascadeShopifyBackorder(pn) } catch (e) { console.warn('[SS] Shopify sync after deduction failed', e) }
   return true
@@ -15161,7 +15261,7 @@ async function voidSweep(): Promise&lt;any&gt; {
 // [v23.77 #1] Who may call this function's ACTIONS (webhooks are separate and never gated). Mode comes from
 // the EDGE_AUTH_MODE secret: 'log' (default - allow, but record every call without an ERP login in error_log
 // so you can see which tool still needs updating), 'enforce' (refuse them), 'off'.
-const EDGE_BUILD = 'v23.119'
+const EDGE_BUILD = 'v23.120'
 const _gateLogged: Record&lt;string, number&gt; = {}
 async function authGate(req: Request, fn: string, action: string): Promise&lt;Response | null&gt; {
   const mode = (Deno.env.get('EDGE_AUTH_MODE') || 'log').toLowerCase()
@@ -15494,6 +15594,7 @@ async function handleRequest(req: Request): Promise&lt;Response&gt; {
   }
   if (body.action === 'resync_backorder') {
     // [v23.102] shopify-orders calls this when an order is placed, cancelled or edited: open demand changed, so availability may have.
+    _needCache = null   // an order was placed, cancelled or edited: what is claimed has changed
     const pns: string[] = Array.isArray(body.pns) ? body.pns.map((x: any) =&gt; String(x).trim()).filter(Boolean).slice(0, 20) : []
     const done: string[] = []
     for (const raw of pns) {
@@ -15502,6 +15603,7 @@ async function handleRequest(req: Request): Promise&lt;Response&gt; {
         const target = it ? await onHandOf(it.pn) : null
         if (!target) continue
         await syncShopifyBackorder(target.row.pn, target.oh, 'order_event', { onlyIfChanged: true })
+        try { await recheckSharedParts(target.row.pn) } catch (e) { console.warn('[SS] shared-part recheck failed for', raw, e) }
         done.push(target.row.pn)
       } catch (e) { console.warn('[SS] resync_backorder failed for', raw, e) }
     }
@@ -17347,7 +17449,7 @@ async function bulkSyncShopifyBackorder(){
   for(const a of fgs){
     const pn=dispPn(a);
     if(done>0)await new Promise(function(res){setTimeout(res,120);}); // pace: each SKU now does several Shopify calls
-    const b=buildabilityForBackorder(a.pn);
+    const b=backorderBuildable(a.pn);
     const oh=a.total_on_hand||0;
     let isBackorder=decideBackorder(!!a.force_backorder,oh,b.hasBOM,b.maxBuild,backorderReserved(a.pn));
     const template=isBackorder?(S.settings.shopify_backorder_template||'backorder'):'';
@@ -31238,7 +31340,7 @@ function _ubMax(pn,pm,am,includeItem,_d){
 // [SHARED] True max buildable respecting SHARED pools: subassembly on-hand is consumed before building
 // from raw parts, and a part used in multiple places draws from ONE stock pool. Feasibility is monotonic
 // in N, so binary-search the largest feasible N. includeItem lets the backorder path drop packaging/supply.
-function _maxBuildShared(pn,pm,am,includeItem){
+function _maxBuildShared(pn,pm,am,includeItem,netPart,netSub){   // netPart / netSub (optional): what is left of a part / sub-assembly after open orders have claimed theirs
   var ub=_ubMax(pn,pm,am,includeItem,0);
   if(ub===Infinity)return Infinity;
   if(!(ub>0))return 0;
@@ -31253,13 +31355,13 @@ function _maxBuildShared(pn,pm,am,includeItem){
         var need=count*(i.qty||1); if(need<=0)continue;
         var isSub=i.item_type==='assembly'||i.item_type==='subassembly'||!!am[cc];
         if(isSub){
-          if(subLeft[cc]===undefined){var sa=am[cc];subLeft[cc]=sa?Math.max(0,sa.total_on_hand||0):0;}
+          if(subLeft[cc]===undefined){var sa=am[cc];subLeft[cc]=sa?Math.max(0,netSub?netSub(cc,sa):(sa.total_on_hand||0)):0;}
           var fromStock=Math.min(need,subLeft[cc]); subLeft[cc]-=fromStock;
           var toBuild=need-fromStock;
           if(toBuild>0){ if((bomsEff()[cc]||[]).length===0){ok=false;return;} explode(cc,toBuild,depth+1); }
         } else {
           partUsed[cc]=(partUsed[cc]||0)+need;
-          var p=pm[cc]; var stock=p?(p.total_unpckgd||0):0;
+          var p=pm[cc]; var stock=p?(netPart?netPart(cc,p):(p.total_unpckgd||0)):0;
           if(partUsed[cc]>stock){ok=false;return;}
         }
       }
@@ -35310,7 +35412,7 @@ window.renderDataGapsPanel=renderDataGapsPanel;window.dataGapRows=dataGapRows;
 // version ships, so a missed redeploy shows up instead of hiding.
 // ===================================================================================================
 var EDGE_EXPECTED_BUILD='v23.79';
-var EDGE_EXPECTED={'shopify-orders':'v23.88','shipstation-ship':'v23.119','ops-cron':'v1.5','flagged-orders':'v1.1','customs-sync':'v1.0','customs-fill':'v1.6','po-email':'v1.3'}; // per function: each is redeployed only when it changes
+var EDGE_EXPECTED={'shopify-orders':'v23.88','shipstation-ship':'v23.120','ops-cron':'v1.5','flagged-orders':'v1.1','customs-sync':'v1.0','customs-fill':'v1.6','po-email':'v1.3'}; // per function: each is redeployed only when it changes
 async function checkEdgeVersions(){
   S._edgeVers={checking:true};render();
   var out={};
