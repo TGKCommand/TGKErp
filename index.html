@@ -711,7 +711,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.221';
+const TGK_ERP_VERSION = 'v23.222';
 const TGK_ERP_BUILD_DATE = '2026-11-18';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -35453,7 +35453,7 @@ window.renderDataGapsPanel=renderDataGapsPanel;window.dataGapRows=dataGapRows;
 // version ships, so a missed redeploy shows up instead of hiding.
 // ===================================================================================================
 var EDGE_EXPECTED_BUILD='v23.79';
-var EDGE_EXPECTED={'shopify-orders':'v23.88','shipstation-ship':'v23.121','ops-cron':'v1.5','flagged-orders':'v1.1','customs-sync':'v1.0','customs-fill':'v1.6','po-email':'v1.3'}; // per function: each is redeployed only when it changes
+var EDGE_EXPECTED={'shopify-orders':'v23.88','shipstation-ship':'v23.121','ops-cron':'v1.5','flagged-orders':'v1.1','customs-sync':'v1.0','customs-fill':'v1.6','po-email':'v1.3','shopify-prices':'v1.0'}; // per function: each is redeployed only when it changes
 async function checkEdgeVersions(){
   S._edgeVers={checking:true};render();
   var out={};
@@ -43827,6 +43827,7 @@ function renderPriceList(){
     +(_dirtyShip?'<button class="btn btn-sm" onclick="tidyShippingValues()" title="Fix stray minus signs and formatting in the shipping boxes (for example -$50.00 or $50.00-)">Tidy shipping ('+_dirtyShip+')</button>':'')
  +(_blank?'<button class="btn btn-sm" onclick="fillProductPages()" '+(S._plHandles?(_fillable?'':'disabled '):'')+'title="'+(_fillable?'Fill the blank Product Page boxes from your website products (matched by SKU). Pages already filled in are never changed.':'No blank product has a matching page on the website yet')+'">&#9889; Fill product pages'+(_fillable?' ('+_fillable+')':'')+'</button>':'')
  +'<button class="btn btn-sm btn-teal" onclick="publishPriceListNow()" title="Push current prices to all dealer portals">&#8593; Publish to Dealers</button>'
+    +(S.currentRole==='admin'?'<button class="btn btn-sm" onclick="openMsrpCheck()" title="Compare every MSRP with Shopify and choose which is right">&#36; MSRP check</button>':'')
     +'<button class="btn btn-sm" onclick="printPriceList()">Print</button>'
     +'<button class="btn btn-sm" onclick="openNoteHighlights()" title="Highlight rows by keyword in the Notes column">&#127912; Note Colors</button>'
     +'</div></div>'
@@ -43924,6 +43925,146 @@ async function savePriceField(asmId,field,value,el){
     render();
     requestAnimationFrame(function(){ var s2=document.querySelector('.content-inner'); if(s2){ s2.scrollTop=_y; } else { window.scrollTo(0,_y); } });
   }
+}
+// ---- [v23.222] MSRP check: compare the ERP's MSRPs with Shopify's prices, pick which one is right, or set a new one that goes to both ----
+// Shopify's regular price is its "compare at" price while an item is on sale there (compare-at above price), otherwise its price. That is what an MSRP is compared with, and what "Use ERP" changes.
+// Reads and writes go through the shopify-prices server function (admin only).
+async function mspFn(body){
+  var tok=SUPA_KEY;try{var ss=await db.auth.getSession();if(ss&&ss.data&&ss.data.session&&ss.data.session.access_token)tok=ss.data.session.access_token;}catch(e){}
+  var r=await fetch(SUPA_URL+'/functions/v1/shopify-prices',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+tok,'apikey':SUPA_KEY},body:JSON.stringify(body)});
+  var j={};try{j=await r.json();}catch(e){}
+  if(r.status===404)throw new Error('The shopify-prices function is not deployed yet. Add it in Supabase (Edge Functions) first.');
+  if(!r.ok)throw new Error(j.error||('HTTP '+r.status));
+  return j;
+}
+function mspMoney(n){return (n==null||!isFinite(n))?'—':'$'+Number(n).toFixed(2);}
+function mspBuild(){
+  var m=S._msp;if(!m||!m.variants)return [];
+  var idx={};(S.assemblies||[]).forEach(function(a){if(a.pn)idx[String(a.pn).toUpperCase()]=a;if(a.new_sku)idx[String(a.new_sku).toUpperCase()]=a;});
+  var rows=[],seen={};
+  m.variants.forEach(function(v){
+    var onSale=v.compare_at!=null&&v.price!=null&&v.compare_at>v.price;
+    var reg=onSale?v.compare_at:v.price;
+    var a=idx[String(v.sku).toUpperCase()];
+    if(!a){rows.push({k:'v:'+v.id,kind:'shop',v:v,reg:reg,onSale:onSale,sku:v.sku,name:v.product_title+(v.title?' – '+v.title:'')});return;}
+    seen[a.id]=1;
+    var erp=Number(a.msrp);if(!(erp>0))erp=null;
+    var diff=erp==null||reg==null||Math.abs(erp-reg)>0.005;
+    rows.push({k:'v:'+v.id,kind:diff?'diff':'same',a:a,v:v,erp:erp,reg:reg,onSale:onSale,sku:dispPn(a),name:a.description||v.product_title});
+  });
+  (S.assemblies||[]).filter(plPoolOk).forEach(function(a){if(seen[a.id])return;var erp=Number(a.msrp);rows.push({k:'a:'+a.id,kind:'erp',a:a,erp:erp>0?erp:null,sku:dispPn(a),name:a.description||''});});
+  rows.sort(function(x,y){return String(x.sku).localeCompare(String(y.sku),undefined,{numeric:true});});
+  return rows;
+}
+function mspRow(k){return mspBuild().find(function(r){return r.k===k;});}
+function openMsrpCheck(){
+  if(S.currentRole!=='admin'){toast('Only admins can use the MSRP check');return;}
+  var old=document.getElementById('msp-ov');if(old)old.remove();
+  S._msp=S._msp||{variants:null,filter:'diff',q:'',sel:{},busy:false};
+  var ov=document.createElement('div');ov.id='msp-ov';
+  ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:9100;display:flex;align-items:center;justify-content:center;padding:16px';
+  ov.innerHTML='<div style="background:var(--bg);border-radius:var(--r-md);max-width:1120px;width:100%;max-height:90vh;display:flex;flex-direction:column;box-shadow:0 20px 60px rgba(0,0,0,.4);overflow:hidden">'
+    +'<div style="padding:14px 18px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:10px;flex-shrink:0"><div style="flex:1"><div style="font-size:var(--t-lg);font-weight:700">MSRP check: ERP vs Shopify</div>'
+    +'<div style="font-size:var(--t-sm);color:var(--text3);margin-top:1px">Where the two disagree, pick the one that is right. “Use ERP” changes Shopify; “Use Shopify” changes the ERP; or type a new price and set both.</div></div>'
+    +'<button onclick="document.getElementById(\'msp-ov\').remove()" style="background:none;border:none;font-size:var(--t-2xl);cursor:pointer;color:var(--text3);line-height:1.25">×</button></div>'
+    +'<div style="padding:10px 18px;border-bottom:1px solid var(--border);display:flex;gap:8px;flex-wrap:wrap;align-items:center;flex-shrink:0">'
+    +'<input id="msp-q" placeholder="Search SKU or name…" oninput="S._msp.q=this.value;mspPaint()" style="padding:6px 10px;font-size:var(--t-md);background:var(--bg1);border:1px solid var(--border);border-radius:var(--r-md);color:var(--text);min-width:220px" value="'+escHtml(S._msp.q||'')+'">'
+    +'<span id="msp-tabs" style="display:flex;gap:4px;flex-wrap:wrap"></span>'
+    +'<button class="btn btn-sm" id="msp-load" onclick="mspLoad()">Load from Shopify</button>'
+    +'<span style="margin-left:auto;display:flex;gap:6px"><button class="btn btn-sm btn-teal" id="msp-bulk-erp" onclick="mspBulk(\'erp\')">Use ERP for selected</button><button class="btn btn-sm btn-teal" id="msp-bulk-shop" onclick="mspBulk(\'shop\')">Use Shopify for selected</button></span></div>'
+    +'<div id="msp-msg" style="padding:6px 18px;font-size:var(--t-sm);color:var(--text3);flex-shrink:0"></div>'
+    +'<div id="msp-rows" style="overflow:auto;flex:1;padding:0 8px 8px"></div>'
+    +'<div style="padding:8px 18px;border-top:1px solid var(--border);font-size:var(--t-xs);color:var(--text3);flex-shrink:0">After changing ERP MSRPs, press Publish to Dealers on the Master Price List so dealer portals pick them up. While an item is on sale in Shopify (compare-at price above price), its regular price is the compare-at price: “Use ERP” changes that, never the sale price.</div></div>';
+  document.body.appendChild(ov);
+  if(S._msp.variants)mspPaint();else mspLoad();
+}
+async function mspLoad(){
+  var m=S._msp;if(m.busy)return;m.busy=true;var msg=document.getElementById('msp-msg');if(msg)msg.textContent='Reading prices from Shopify… (a few seconds)';
+  try{var j=await mspFn({action:'list'});m.variants=j.variants||[];m.sel={};m.loadedAt=new Date();}
+  catch(e){if(msg)msg.innerHTML='<span style="color:var(--red)">'+escHtml(e.message||String(e))+'</span>';m.busy=false;return;}
+  m.busy=false;mspPaint();
+}
+function mspPaint(){
+  var m=S._msp,box=document.getElementById('msp-rows');if(!box)return;
+  if(!m.variants){box.innerHTML='';return;}
+  var all=mspBuild(),q=String(m.q||'').trim().toLowerCase();
+  var cnt={diff:0,same:0,shop:0,erp:0,all:all.length};all.forEach(function(r){cnt[r.kind]++;});
+  var tabs=[['diff','Different'],['same','Match'],['shop','Only in Shopify'],['erp','Only in ERP'],['all','All']];
+  document.getElementById('msp-tabs').innerHTML=tabs.map(function(t){var on=m.filter===t[0];return '<button class="btn btn-sm'+(on?' btn-teal':'')+'" onclick="S._msp.filter=\''+t[0]+'\';mspPaint()">'+t[1]+' ('+cnt[t[0]]+')</button>';}).join('');
+  var list=all.filter(function(r){if(m.filter!=='all'&&r.kind!==m.filter)return false;return !q||(String(r.sku)+' '+String(r.name)+' '+(r.v?r.v.sku:'')).toLowerCase().indexOf(q)!==-1;});
+  var nsel=Object.keys(m.sel).filter(function(k){return m.sel[k];}).length;
+  var msg=document.getElementById('msp-msg');
+  if(msg)msg.textContent='Read '+m.variants.length+' Shopify prices'+(m.loadedAt?' at '+m.loadedAt.toLocaleTimeString([], {hour:'numeric',minute:'2-digit'}):'')+' · '+cnt.diff+' differ · '+list.length+' shown'+(nsel?' · '+nsel+' selected':'');
+  var shown=list.slice(0,300);
+  var th='padding:6px 8px;text-align:left;font-size:var(--t-xs);letter-spacing:.06em;text-transform:uppercase;color:var(--text3);position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--border)';
+  var h='<table style="width:100%;border-collapse:collapse;font-size:var(--t-sm)"><thead><tr><th style="'+th+';width:26px"><input type="checkbox" onchange="mspAll(this.checked)"></th><th style="'+th+'">SKU</th><th style="'+th+'">Name</th><th style="'+th+';text-align:right">ERP MSRP</th><th style="'+th+';text-align:right">Shopify</th><th style="'+th+'">Gap</th><th style="'+th+'">Choose</th></tr></thead><tbody>';
+  shown.forEach(function(r){
+    var gap='',act='';
+    if(r.kind==='diff'||r.kind==='same'){
+      if(r.erp==null)gap='<span style="color:var(--orange)">ERP has no MSRP</span>';
+      else if(r.kind==='diff'){var d=r.erp-r.reg;gap='<span style="color:var(--red);font-weight:700">ERP '+(d>0?'higher':'lower')+' by '+mspMoney(Math.abs(d))+'</span>';}
+      else gap='<span style="color:var(--text3)">same</span>';
+      act=(r.erp!=null&&r.kind==='diff'?'<button class="btn btn-sm" onclick="mspOne(this,\'erp\')" title="Change Shopify to the ERP price">Use ERP '+mspMoney(r.erp)+'</button> ':'')
+        +(r.kind==='diff'&&r.reg!=null?'<button class="btn btn-sm" onclick="mspOne(this,\'shop\')" title="Change the ERP to the Shopify price">Use Shopify '+mspMoney(r.reg)+'</button> ':'')
+        +'<span style="white-space:nowrap"><input type="number" step="0.01" min="0" placeholder="new $" style="width:78px;padding:4px 6px;font-size:var(--t-sm);background:var(--bg1);border:1px solid var(--border);border-radius:var(--r-md);color:var(--text)"> <button class="btn btn-sm btn-teal" onclick="mspOne(this,\'both\')" title="Set this price in the ERP and in Shopify">Set both</button></span>';
+    }else if(r.kind==='shop'){gap='<span style="color:var(--text3)">Not in the ERP</span>';}
+    else{gap='<span style="color:var(--text3)">Not in Shopify</span>';}
+    var status=r.v&&r.v.status&&r.v.status!=='ACTIVE'?' <span class="pill" style="font-size:var(--t-xs)">'+escHtml(r.v.status.toLowerCase())+'</span>':'';
+    var canSel=(r.kind==='diff');
+    h+='<tr data-k="'+escHtml(r.k)+'" style="border-bottom:1px solid var(--border)"><td style="padding:6px 8px">'+(canSel?'<input type="checkbox" '+(m.sel[r.k]?'checked ':'')+'onchange="S._msp.sel[this.closest(\'tr\').dataset.k]=this.checked;mspPaintMsg()">':'')+'</td>'
+      +'<td style="padding:6px 8px;font-family:var(--mono)">'+escHtml(r.sku)+status+'</td><td style="padding:6px 8px;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="'+escHtml(r.name||'')+'">'+escHtml(r.name||'')+'</td>'
+      +'<td style="padding:6px 8px;text-align:right;font-weight:600">'+mspMoney(r.erp)+'</td>'
+      +'<td style="padding:6px 8px;text-align:right;font-weight:600">'+mspMoney(r.reg)+(r.onSale?'<div class="t3xs" style="color:var(--red)" title="Shopify is selling this below its regular price">on sale '+mspMoney(r.v.price)+'</div>':'')+'</td>'
+      +'<td style="padding:6px 8px">'+gap+'</td><td style="padding:6px 8px">'+act+'</td></tr>';
+  });
+  h+='</tbody></table>'+(list.length>300?'<div class="t3s" style="padding:10px">Showing the first 300 of '+list.length+'. Search to narrow it down.</div>':'')+(!list.length?'<div class="t3s" style="padding:24px;text-align:center">Nothing here.</div>':'');
+  var y=box.scrollTop;box.innerHTML=h;box.scrollTop=y;
+}
+function mspPaintMsg(){var m=S._msp,n=Object.keys(m.sel).filter(function(k){return m.sel[k];}).length,msg=document.getElementById('msp-msg');if(msg)msg.textContent=msg.textContent.replace(/ · \d+ selected$/,'')+(n?' · '+n+' selected':'');}
+function mspAll(on){var m=S._msp;mspBuild().forEach(function(r){if(r.kind==='diff'&&(m.filter==='all'||m.filter==='diff')){var q=String(m.q||'').trim().toLowerCase();if(!q||(String(r.sku)+' '+String(r.name)).toLowerCase().indexOf(q)!==-1)m.sel[r.k]=on;}});mspPaint();}
+function mspOne(btn,mode){
+  var tr=btn.closest('tr'),k=tr&&tr.dataset.k,r=mspRow(k);if(!r)return;
+  var val=null;
+  if(mode==='both'){var inp=tr.querySelector('input[type=number]');val=parseFloat(inp&&inp.value);if(!(val>0)){toast('Type the new price first');return;}}
+  mspApply([{row:r,mode:mode,val:val}]);
+}
+function mspBulk(mode){
+  var m=S._msp,items=mspBuild().filter(function(r){return m.sel[r.k]&&r.kind==='diff';}).map(function(r){return {row:r,mode:mode};});
+  items=items.filter(function(i){return mode==='erp'?(i.row.erp>0):(i.row.reg>0);});
+  if(!items.length){toast('Tick the rows first (only rows that differ can be ticked)');return;}
+  if(!confirm((mode==='erp'?'Change '+items.length+' price'+(items.length!==1?'s':'')+' in SHOPIFY to match the ERP?':'Change '+items.length+' MSRP'+(items.length!==1?'s':'')+' in the ERP to match Shopify?')+'\n\nThis changes live prices.'))return;
+  mspApply(items);
+}
+async function mspApply(items){
+  var m=S._msp;if(m.busy)return;m.busy=true;var msg=document.getElementById('msp-msg');if(msg)msg.textContent='Saving…';
+  var shop=[],byKey={},erpDone=0,shopDone=0,fails=[];
+  items.forEach(function(it){
+    var r=it.row,target=it.mode==='erp'?r.erp:it.mode==='shop'?r.reg:it.val;
+    if(!(target>0)||(it.mode!=='shop'&&!r.v&&it.mode!=='both')){fails.push((r.sku||'?')+': nothing to change');return;}
+    it.target=target;
+    if(it.mode!=='shop'&&r.v){var c={variant_id:r.v.id,product_id:r.v.product_id};if(r.onSale)c.compare_at=target;else c.price=target;byKey[r.v.id]=it;shop.push(c);}
+  });
+  var shopOk={};
+  for(var i=0;i<shop.length;i+=40){
+    try{var j=await mspFn({action:'set',changes:shop.slice(i,i+40)});
+      (j.results||[]).forEach(function(x){var it=byKey[x.variant_id];if(!it)return;
+        if(x.ok){shopOk[x.variant_id]=1;shopDone++;var v=it.row.v;if(v){v.price=x.price;v.compare_at=x.compare_at;}
+          logAction('MSRP check: Shopify '+it.row.sku+' '+(it.row.onSale?'regular':'price')+' '+mspMoney(it.row.reg)+'→'+mspMoney(it.target),'assemblies',it.row.a?it.row.a.pn:null,{shopify:it.row.reg},{shopify:it.target}).catch(function(){});}
+        else fails.push(it.row.sku+': '+(x.error||'Shopify refused'));});
+    }catch(e){shop.slice(i,i+40).forEach(function(c){var it=byKey[c.variant_id];fails.push((it?it.row.sku:'?')+': '+(e.message||e));});}
+  }
+  for(var n=0;n<items.length;n++){
+    var it=items[n],r=it.row;if(!it.target||!r.a||it.mode==='erp')continue;
+    if(it.mode==='both'&&r.v&&!shopOk[r.v.id])continue;   // Shopify refused: leave the ERP as it was so the two still show as different
+    var prev=r.a.msrp,upd={msrp:it.target,updated_at:new Date().toISOString()};
+    var res=await db.from('assemblies').update(upd).eq('id',r.a.id);
+    if(res.error){fails.push(r.sku+': ERP '+res.error.message);continue;}
+    erpDone++;S.assemblies=S.assemblies.map(function(a){return a.id===r.a.id?Object.assign({},a,upd):a;});
+    logAction('MSRP check: '+dispSku(r.a.pn)+' msrp '+prev+'→'+it.target,'assemblies',r.a.pn,{msrp:prev},{msrp:it.target}).catch(function(){});
+  }
+  m.busy=false;m.sel={};mspPaint();
+  toast((shopDone?'Shopify updated: '+shopDone+'. ':'')+(erpDone?'ERP updated: '+erpDone+'. ':'')+(fails.length?fails.length+' failed ('+fails[0]+')':(shopDone||erpDone?'Done':'Nothing changed')),fails.length?7000:3500);
+  if(erpDone){try{render();}catch(e){}}
 }
 function printPriceList(){
   var content=document.querySelector('.content-inner');if(!content)return;
