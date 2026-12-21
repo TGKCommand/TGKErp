@@ -1,61 +1,47 @@
-# Parts Intelligence Center: Sandbox Operator Checklist
+# Parts Intelligence Center: Sandbox Operator Checklist (revised, security-reviewed)
 
-**One list, in order.** Each step is tagged **JON** (you do it) or **CLAUDE** (I do it). Nothing here touches production (`piamamighqiielfztgic`). Never paste a key into chat. Every secret goes into the Supabase or GitHub settings screen named below.
+I automated everything I can. What is left needs **your** accounts, so it is four short actions. Nothing here touches production (`piamamighqiielfztgic`); no key ever goes into chat.
 
-## What I found about access
-- Connected to me: **GitHub** only (plus Meetings). There is **no Supabase connector** I can use, and this workspace's network blocks Supabase hosts. So I cannot reach a sandbox directly.
-- **Safest route (recommended):** a small **private** GitHub repo runs the work. Your keys live in that repo's *Secrets*. I push a request file, GitHub runs it against the sandbox, results are saved back to that private repo and I read them through GitHub.
-- **Why private:** `TGKCommand/TGKErp` is **public**. Research results and your legacy exports must never be committed there. Everything below that carries data uses the new private repo.
-- Manual fallback: run the same commands on your own computer (each step shows both).
+## What I could and could not do
+| Item | Result |
+|---|---|
+| Review/extend branch `feature/parts-intelligence-center` | Done and pushed (41 of 41 local tests pass) |
+| Create private repo `TGKPiSandbox` | **Blocked**: the GitHub connection returned 403 "Resource not accessible by integration" (no repo-creation permission). `bootstrap_sandbox.sh` creates it with your own login in one step |
+| Create the Supabase sandbox, migrations, users, function, scheduler | **Blocked**: no Supabase connector, and this workspace cannot reach Supabase hosts. Scripted in `bootstrap_sandbox.sh` (untested against live services; has `--dry-run`) |
+| Anthropic workspace/key | **Needs you**: account and spend authorisation. Create a separate low-limit workspace and key; the script asks for it with a hidden prompt |
+| Read the four workspace rows and ERP SKUs | **Blocked**: I cannot reach production, and I should not. Read-only export queries are in `EXPORT_SPEC.md` |
 
----
+## Your four actions
+1. **Anthropic (2 min).** console.anthropic.com > Workspaces > create `tgk-pi-sandbox`, set a monthly spend limit (suggest $20), create one API key inside it. Keep it on screen for step 2.
+2. **Run one command on your computer** (needs `supabase`, `gh`, `psql`, `node 22`, `jq` and a checkout of the TGKErp feature branch; run `supabase login` and `gh auth login` first). Get your Supabase org id from the dashboard (Organization settings):
+   `bash supabase/pi-sandbox/bootstrap_sandbox.sh --org-id <ORG_ID>` (add `--dry-run` first to preview).
+   It creates the sandbox, enables `pg_cron`/`pg_net`/Vault, runs the five SQL files, makes two test users, sets function secrets, deploys `pi-research` to the sandbox only, schedules the worker, creates the private repo `TGKPiSandbox` with the gated `pi-sandbox` Environment (you are the required reviewer), and stores the secrets there. It asks for the Anthropic key once (hidden).
+3. **Export the data (read-only, in the production SQL editor)** exactly as `EXPORT_SPEC.md` says, into a folder outside any repo (for example `~/tgk_exports`), then run:
+   `bash supabase/pi-sandbox/local_import.sh ~/tgk_exports`
+   The raw files stay on your computer. Paste back only the counts-only summary it prints.
+4. **Tell me "sandbox ready"** (no keys). I then trigger the `verify` action and you click *Approve* on the Environment prompt in GitHub. I continue to the import review and Tests A, B, C; each run needs one approval click.
 
-## Part A. Sandbox database (JON)
-1. **JON** Supabase dashboard > *New project*. Name `tgk-pi-sandbox`. Choose a region, save the DB password in your password manager. **Check the project ref is not `piamamighqiielfztgic`.**
-2. **JON** *Database > Extensions*: enable `pg_cron`, `pg_net`, `supabase_vault`.
-3. **JON** *SQL Editor*, run these files **in order**, each pasted whole from the `feature/parts-intelligence-center` branch of TGKErp:
-   1. `supabase/pi-sandbox/prereqs.sql` (sandbox-only `profiles` table)
-   2. `supabase/migrations/20261221000000_pi_stage1_schema.sql`
-   3. `supabase/migrations/20261221000100_pi_stage2_engine.sql`
-   4. `supabase/migrations/20261221000200_pi_legacy_staging.sql`
-   5. `supabase/migrations/20261221000300_pi_sandbox_runner.sql`
-   Each should end with "Success". Tell me if any step errors (paste the error text only).
-4. **JON** *Authentication > Users > Add user*: create two users, an **admin** and a **staff** user (email + password, auto-confirm). Copy the admin user's UUID.
-5. **JON** SQL Editor, replace the UUIDs and run:
-   ```sql
-   insert into profiles (id, role) values ('<ADMIN-UUID>', 'admin'), ('<STAFF-UUID>', 'user');
-   ```
-6. **JON** *Project Settings > API*: note the **Project URL** and the **service_role** key (only for step 12, never for chat).
-
-## Part B. Function and scheduler (JON, optional until Part D works)
-7. **JON** *Edge Functions > Secrets* (sandbox project): add `PI_TICK_SECRET` (any long random string) and `ANTHROPIC_API_KEY` (the restricted key from step 9). Optional: `PI_MODEL`, `PI_RATE_PER_MIN`.
-8. **JON** Deploy `pi-research` to the **sandbox ref only**:
-   `supabase functions deploy pi-research --project-ref <SANDBOX-REF> --no-verify-jwt` (run from a TGKErp checkout of the feature branch).
-   Then store the tick secret in Vault and schedule it by filling the placeholders in `supabase/pi-scheduler/schedule.sql.template` (SQL Editor). Run `supabase/pi-sandbox/scheduler_checks.sql` and send me the output.
-   *The GitHub route in Part C does not need this step to produce results. It proves the scheduler path separately.*
-
-## Part C. Anthropic key and GitHub runner (JON then CLAUDE)
-9. **JON** console.anthropic.com > *Workspaces > Create* `tgk-pi-sandbox`, set a **low monthly spend limit** (suggest $20), create an API key inside that workspace only.
-10. **JON** GitHub > *New repository* > **Private**, name `TGKPiSandbox`. Add me to it the same way the other repos are authorised (tell me when it exists).
-11. **JON** In that repo add the file `.github/workflows/pi-sandbox-run.yml` (copy of `supabase/pi-sandbox/workflow/pi-sandbox-run.yml`).
-12. **JON** In `TGKPiSandbox` > *Settings > Secrets and variables > Actions*, create 4 secrets: `SANDBOX_URL` (e.g. `https://abcd1234.supabase.co`), `SANDBOX_SERVICE_KEY`, `SANDBOX_OWNER_ID` (the admin UUID), `ANTHROPIC_API_KEY`.
-13. **CLAUDE** Trigger the workflow with action `verify` (or ask you to click *Run workflow*), read `results/verify_*.json`, and report: authentication, model availability, web search, pause/resume, rate-limit headers, token usage, real API errors. If you prefer your own machine instead:
-    `ANTHROPIC_API_KEY=... node --experimental-strip-types supabase/pi-sandbox/verify_anthropic.ts` then paste the JSON (it holds no key).
-
-## Part D. Existing TGK data (JON exports, CLAUDE imports)
-14. **JON** Run the read-only queries in `supabase/pi-sandbox/EXPORT_SPEC.md` in the **production** SQL Editor (read-only `select`s only): the four `workspace` rows (`tgk_llv_v1`, `tgk_skus_v1`, `tgk_mapper_v2`, `tgk_mm_v1`), the ERP `TGK-LL-%` SKUs (excluding `TGK-LL-ADJ%`), headlight links separately, and any fitment rows.
-15. **JON** Save each result's `value` as `exports/<key>.json` in **TGKPiSandbox** (private repo only).
-16. **CLAUDE** Import into the sandbox, preserving original IDs. Report: record counts, duplicates, conflicts, missing part numbers, wrongly mapped fields, records needing manual review, with special attention to `senspn` (sensor number, not a link number), front vs rear lengths, and ride-height vs headlight.
-
-## Part E. First real research (CLAUDE)
-17. **CLAUDE** Run Tests A, B and C with real TGK products and vehicles from your data, one request file each. Every finding is checked against its source URL and quote. False positives, gaps and failures are logged. No opportunity ranking from incomplete data.
-18. **CLAUDE** Final Phase 6 report: what you did, what I did, what works, what live research returned, what failed, what to fix, and whether the engine is ready for the dashboard.
+## What I do after step 4
+- **CLAUDE** run the real Anthropic verifier and report authentication, model, web search, pause/resume, rate limits, token usage, real errors.
+- **CLAUDE** review the import summary (duplicates, conflicts, missing part numbers, `senspn`, front/rear lengths, headlight vs ride-height).
+- **CLAUDE** run Tests A, B and C with real TGK products and vehicles (request files hold only SKU, vehicle and OEM number), check every source URL and quote, log false positives and failures, rank opportunities only from complete evidence, and write the final Phase 6 report.
 
 ---
 
-### What I still need from you to start (smallest set)
-1. Sandbox project created, steps 1 to 5 done.
-2. Private repo `TGKPiSandbox` with the workflow and 4 secrets (steps 9 to 12).
-3. The exports in `exports/` (steps 14 and 15).
+## Security audit of the GitHub workflow (`workflow/pi-sandbox-run.yml`)
+| Requirement | How it is met |
+|---|---|
+| Manual execution only | Only `workflow_dispatch`; no push, pull_request or schedule trigger |
+| No untrusted PR execution | No PR trigger; repo is private; default workflow permissions set to read-only and PR approval by workflows off |
+| Minimal permissions | Top level `permissions: {}`; `research` job `contents: read`; only the `publish` job has `contents: write` and it has no secrets |
+| No secret/env logging | Nothing prints env; errors pass through a scrubber; guard prints only the ref |
+| No credentials in artifacts | Output is sanitized, scrubbed, and scanned for key-shaped text before upload and again before commit |
+| Restricted retention | Artifact `retention-days: 1` |
+| Sandbox URL validated before database access | `guard.ts` runs first: exact `https://<ref>.supabase.co`, must equal the allow-listed `SANDBOX_REF`, service key's own project claim must match |
+| Service key only in the sandbox workflow | Stored as an Environment secret on `pi-sandbox` (requires your approval per run); not in browser code, not committed; `check_repo_safety.sh` scans for key-shaped text |
+| Hard production block | Guard refuses the production ref in the URL, the ref variable and the key; the runner also refuses any database lacking the sandbox marker `pi_is_sandbox()` (created only by `prereqs.sql`); `check_repo_safety.sh` fails if any workflow names the production ref. The fallback scheduler workflow in TGKErp is now manual-only and refuses it too |
+| Code that runs with secrets | A commit SHA you approve, verified to be on the feature branch; no floating branch |
+| Actions pinning | Only GitHub's own `actions/checkout`, `upload-artifact`, `download-artifact` at `@v4`. I could not resolve commit SHAs from here; pin them if you want stricter supply-chain control |
+| Existing production workflow | `deploy-supabase-functions.yml` (production deploy on push to main) is unchanged; it only triggers on merge to main, which I will not do |
 
-Until step 13 returns a real API response, nothing is claimed as live.
+Not proven live: the GitHub workflow run, the bootstrap script, the Anthropic calls, Supabase RLS on the real project. Nothing is claimed live until a real request succeeds.
