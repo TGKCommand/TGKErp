@@ -18,7 +18,7 @@ and no secret is ever pasted into chat: each secret is set by you in the dashboa
 
 ## 1. Steps
 1. Create the sandbox project. Note its ref (not production's `piamamighqiielfztgic`).
-2. SQL editor: run `prereqs.sql`, then the three migrations in order. Then run `supabase/tests/pi/00_supabase_stub.sql`? **No** - the stub is for local test databases only; never run it in Supabase.
+2. SQL editor: run `prereqs.sql`, then the three migrations in order. Do not run `supabase/tests/pi/00_supabase_stub.sql` - it is for local test databases only and must never be run in Supabase.
 3. Sign up two users; insert their `profiles` rows (see prereqs.sql).
 4. Set the function secrets, deploy `pi-research` to the sandbox ref.
 5. Enable extensions, fill in and run `schedule.sql.template` (sandbox URL and the same `PI_TICK_SECRET`).
