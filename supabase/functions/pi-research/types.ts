@@ -26,6 +26,7 @@ export interface EngineConfig {
   leaseSeconds: number;
   maxSearchRounds: number;          // pause_turn continuations inside one invocation before the step is deferred
   maxSearchUses: number;
+  officialSearch?: boolean;         // run the official-sources-first search (audi.com, audiusa.com, volkswagen.com) before the general one; default on
   now: () => number;
 }
 

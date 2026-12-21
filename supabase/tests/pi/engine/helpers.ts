@@ -61,7 +61,7 @@ export function pages(map: Record<string, string | PageResult>): PageFetch & { c
 }
 export function cfg(fetchFn: typeof fetch, o: Partial<EngineConfig> = {}): EngineConfig {
   return { apiKey: KEY, pageFetch: (async (url: string) => { const t = CITED.get(keyOf(url)); return t ? page(t, 'Test page', url) : refused(url); }) as PageFetch, model: 'test-model', anthropicUrl: 'http://fake.invalid/v1/messages', fetchFn, worker: 'w-' + Math.random().toString(36).slice(2, 7), rateLimitPerMinute: 1000,
-           stepTimeoutMs: 5000, leaseSeconds: 60, maxSearchRounds: 4, maxSearchUses: 5, now: () => Date.now(), ...o };
+           stepTimeoutMs: 5000, leaseSeconds: 60, maxSearchRounds: 4, maxSearchUses: 5, officialSearch: false, now: () => Date.now(), ...o };
 }
 
 export const STAFF = 'e1000000-0000-0000-0000-000000000001';

@@ -18,7 +18,7 @@ export class AnthropicHttpError extends Error {
 }
 
 /** Run one search conversation to the end (or until the round budget is spent, in which case the state is returned for a later resume). */
-export async function runWebSearch(cfg: EngineConfig, o: { system: string; prompt: string; resume?: SearchState | null; signal?: AbortSignal;
+export async function runWebSearch(cfg: EngineConfig, o: { system: string; prompt: string; resume?: SearchState | null; signal?: AbortSignal; allowedDomains?: string[];
                                                       beforeRound?: () => Promise<boolean> }): Promise<{ done: boolean; state: SearchState }> {
   if (!cfg.apiKey) throw new StepError('The Anthropic key is not configured on the server (edge function secret). Nothing was searched.', { retryable: false, outcome: 'search_failed' });
   const st: SearchState = o.resume ? structuredClone(o.resume) : emptyState();
@@ -32,7 +32,7 @@ export async function runWebSearch(cfg: EngineConfig, o: { system: string; promp
       method: 'POST', signal: o.signal,
       headers: { 'content-type': 'application/json', 'x-api-key': cfg.apiKey, 'anthropic-version': '2023-06-01' },
       body: JSON.stringify({ model: cfg.model, max_tokens: 4096, system: o.system, messages: st.messages,
-                             tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: cfg.maxSearchUses }] }),
+                             tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: cfg.maxSearchUses, ...(o.allowedDomains?.length ? { allowed_domains: o.allowedDomains } : {}) }] }),
     });
     if (!res.ok) {
       const retryAfter = Number(res.headers.get('retry-after')) || 0;
@@ -229,4 +229,12 @@ export function classifyFromPassage(modelValue: unknown, quote: string, basis: B
   const r = classifyComponent(modelValue, quote);
   if ((r.component === 'link_rod' || r.component === 'sensor_with_link') && basis !== 'full_page') return { component: 'unknown', note: `passage not verified on the source page (${basis}); the class stays unknown` };
   return r;
+}
+
+/** The four evidence tiers, kept apart everywhere: a search hit is only DISCOVERY; a URL with a quote the search returned is URL-ONLY; a page we actually read is PAGE-FETCHED;
+ *  only a quote found in that page's text is QUOTE-VERIFIED. Prices and fitment can only ever come from the last tier. */
+export type Tier = 'url_only' | 'page_fetched' | 'quote_verified';
+export const tierOf = (basis: string | null | undefined): Tier => basis === 'full_page' ? 'quote_verified' : basis === 'page_mismatch' ? 'page_fetched' : 'url_only';
+export function tierCounts(rows: { basis?: string | null }[], discovered: number) {
+  const out = { discovered, url_only: 0, page_fetched: 0, quote_verified: 0 }; for (const r of rows) out[tierOf(r.basis)]++; return out;
 }

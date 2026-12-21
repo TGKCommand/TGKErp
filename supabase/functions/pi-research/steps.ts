@@ -4,7 +4,8 @@ import type { ClaimedStep, Db, EngineConfig, Outcome, StepResult } from './types
 import { StepError, StepDefer } from './types.ts';
 import { alnum, basisFor, checkFindings, classifyFromPassage, headlightFields, passageAround, urlKey, UNKNOWN_COMPONENT_CAP, classify, confidenceFor, evidenceTypeFor, httpToStepError, numberInQuote, parseFindings, runWebSearch, URL_ONLY_CAP } from './anthropic.ts';
 import type { Checked, SearchState } from './anthropic.ts';
-import { isHeadlightText } from './anthropic.ts';
+import { isHeadlightText, tierCounts } from './anthropic.ts';
+import { assessSource } from './relevance.ts';
 import { categoryFor, SYSTEM_PROMPT } from './categories.ts';
 import type { VehicleQuery } from './categories.ts';
 import { candidatePairs, compareParts } from './crossref.ts';
@@ -29,7 +30,7 @@ export async function call<T = any>(db: Db, name: string, p: unknown): Promise<T
 }
 
 export const HANDLERS: Record<string, (ctx: Ctx, c: ClaimedStep) => Promise<StepResult>> = {
-  plan, oem_search: oemSearch, refresh_lookup: refreshLookup, competitor_search: competitorSearch, crossref, opportunity, report,
+  plan, oem_official: oemOfficial, oem_search: oemSearch, refresh_lookup: refreshLookup, competitor_search: competitorSearch, crossref, opportunity, report,
 };
 
 // ------------------------------------------------------------------------------------------------ plan
@@ -48,16 +49,16 @@ async function plan(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   if (numbers.length) reuse = await call(ctx.db, 'pi_reuse_lookup', { part_numbers: numbers });
   const stale = reuse.flatMap((r) => r.specs).filter((s: any) => s.is_stale).length;
   return { outcome: 'completed', output: { vehicle_id: veh.id, vehicle_existing: veh.existing, reused_parts: reuse.length, stale_specs: stale },
-           enqueue: [{ kind: 'oem_search', input: { vehicle_id: veh.id, vehicle: pickVehicle(inp), numbers } }] };
+           enqueue: [...(ctx.cfg.officialSearch !== false ? [{ kind: 'oem_official', optional: true, input: { vehicle_id: veh.id, vehicle: pickVehicle(inp), numbers } }] : []), { kind: 'oem_search', input: { vehicle_id: veh.id, vehicle: pickVehicle(inp), numbers } }] };
 }
 const pickVehicle = (i: any): VehicleQuery => ({ make: i.make, model: i.model, chassis_code: i.chassis_code ?? null, year_from: i.year_from ?? null, year_to: i.year_to ?? null, suspension_system: i.suspension_system ?? null, region: i.region ?? null });
 
 // ------------------------------------------------------------------------------------------------ search plumbing
-async function search(ctx: Ctx, c: ClaimedStep, prompt: string): Promise<SearchState> {
+async function search(ctx: Ctx, c: ClaimedStep, prompt: string, allowedDomains?: string[]): Promise<SearchState> {
   const resume: SearchState | null = c.step.input.resume ?? null;
   let out;
   try {
-    out = await runWebSearch(ctx.cfg, { system: SYSTEM_PROMPT, prompt, resume, signal: ctx.signal,
+    out = await runWebSearch(ctx.cfg, { system: SYSTEM_PROMPT, prompt, resume, signal: ctx.signal, allowedDomains,
       beforeRound: async () => await call<boolean>(ctx.db, 'pi_rate_take', { bucket: 'anthropic', limit: ctx.cfg.rateLimitPerMinute, window_seconds: 60 }) });
   } catch (e) { throw httpToStepError(e); }
   if (!out.done) throw new StepDefer('web search paused; resuming where it stopped', 15, out.state);
@@ -108,6 +109,18 @@ async function oemSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
                      { kind: 'opportunity', optional: true, input: { vehicle_id: inp.vehicle_id } }, { kind: 'report' }] };
 }
 
+/** Official sources first: a search restricted (by the search tool itself) to the manufacturer and the official parts catalog. Same gates as every other finding; nothing is trusted more because of where it was found
+ *  except through the trusted-domain table. If these sites give nothing, or the step fails, the general search still runs next. */
+export const OFFICIAL_DOMAINS = ['audi.com', 'audiusa.com', 'volkswagen.com'];   // audiusa.com includes parts.audiusa.com
+async function oemOfficial(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
+  const inp = c.step.input; const slug = await ctx.categorySlug(); const cfg = categoryFor(slug); const v: VehicleQuery = inp.vehicle;
+  const st = await search(ctx, c, cfg.oemPrompt(v, inp.numbers ?? []) + ' Use ONLY the official manufacturer and official parts-catalog sites you are allowed to search; if they do not state it, report nothing.', OFFICIAL_DOMAINS);
+  const res = await ingestPartFindings(ctx, c, st, { vehicleId: inp.vehicle_id, topic: null, target: targetOf(v) });
+  if (res.outcome === 'search_failed') fail('search_failed', 'the official-source search did not run or returned an error: ' + st.errors.join(','));
+  if (res.outcome === 'source_unavailable') fail('source_unavailable', 'the search service was unavailable: ' + st.errors.join(','), 120);
+  return { outcome: res.outcome, output: { ...res.summary, official_only: true, domains: OFFICIAL_DOMAINS } };
+}
+
 async function refreshLookup(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   const numbers: string[] = c.step.input.numbers ?? [];
   const prompt = `Look up these part numbers and report their current specifications and any supersession: ${numbers.join(', ')}. For each report part_number, manufacturer, part_kind ("oem" or "aftermarket"), specs {length_mm, thread, end_fitting, rod_diameter_mm, hole_dia_mm, ball_stud_dia_mm, sensor_type} (only if stated in the quote), superseded_by (only if the page says so), source_url, quote. Return ONE json code block {"findings":[...]}. Never estimate; omit what you cannot find.`;
@@ -126,7 +139,7 @@ async function ingestPartFindings(ctx: Ctx, c: ClaimedStep, st: SearchState, o: 
   const pv = await verifyPages(ctx, accepted);
   const appl = { confirmed: 0, family_only: 0, ambiguous: 0 };
   const log = (reason: string, f: any) => rejected.push({ finding: f, reason });
-  let conflicts = 0, unverified = 0, ingested = 0, droppedSpecs = 0, sensorWithLink = 0, unknownComponent = 0; const partIds: string[] = [];
+  let conflicts = 0, unverified = 0, ingested = 0, droppedSpecs = 0, sensorWithLink = 0, unknownComponent = 0, preserved = 0, withheld = 0; const keptBasis: { basis?: string | null }[] = []; const partIds: string[] = [];
   for (const a of accepted) {
     const f = a.finding;
     if (cfg.functionField && !cfg.functionField.allowed.includes(String(f[cfg.functionField.field]))) { log(`wrong function "${f[cfg.functionField.field]}" - only ${cfg.functionField.allowed.join('/')} accepted`, f); continue; }
@@ -141,6 +154,10 @@ async function ingestPartFindings(ctx: Ctx, c: ClaimedStep, st: SearchState, o: 
       component = cc.component;
       if (component === 'sensor_with_link') sensorWithLink++;
       if (component === 'unknown') unknownComponent++;
+    }
+    if (cfg.functionField) {
+      const rel = assessSource({ url: a.sourceUrl, title: a.page?.title ?? title }, a.quote, o.target ?? null);
+      if (!rel.ok) { log(`irrelevant source: ${rel.reason}`, f); continue; }
     }
     const number = String(f.part_number ?? '').trim();
     if (alnum(number).length < 5 || !alnum(a.quote).includes(alnum(number))) { log('part number is missing or not present in the quote', f); continue; }
@@ -166,7 +183,8 @@ async function ingestPartFindings(ctx: Ctx, c: ClaimedStep, st: SearchState, o: 
                                                        ...(supersede ? { superseded_by_number: f.superseded_by, supersession_evidence_id: ev.id } : {}) });
     if (part.supersession_conflict) conflicts++;
     if (!isUnknown) partIds.push(part.id);                         // unknown parts are not cross-referenced
-    if (o.vehicleId) await call(ctx.db, 'pi_ingest_vehicle_part', { vehicle_id: o.vehicleId, part_number_id: part.id, position: normPosition(f.position), evidence_id: ev.id, component, applicability: fit?.level ?? 'ambiguous' });
+    keptBasis.push({ basis: a.basis });
+    if (o.vehicleId) { const vpr = await call(ctx.db, 'pi_ingest_vehicle_part', { vehicle_id: o.vehicleId, part_number_id: part.id, position: normPosition(f.position), evidence_id: ev.id, component, applicability: fit?.level ?? 'ambiguous' }); if (vpr?.preserved_classification) preserved++; if (vpr?.promotion_withheld) withheld++; }
     for (const s of specs) {
       const r = await call(ctx.db, 'pi_ingest_spec', { part_number_id: part.id, spec_key: s.key, value_num: s.num, value_text: s.text, unit: s.unit, evidence_id: ev.id, project_id: c.project.id });
       if (r.conflict) conflicts++;
@@ -175,7 +193,7 @@ async function ingestPartFindings(ctx: Ctx, c: ClaimedStep, st: SearchState, o: 
     ingested++;
   }
   const outcome = classify({ searches: st.searches, resultCount: st.results.length, errors: st.errors, accepted: ingested, rejected: rejected.length, conflicts, unverified });
-  const summary = { outcome, searches: st.searches, results: st.results.length, search_errors: st.errors, accepted: ingested, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), evidence_basis: pv.basisCounts, pages_checked: pv.pages, applicability: appl, dropped_specs: droppedSpecs, conflicts, unverified, sensor_with_link: sensorWithLink, unknown_component: unknownComponent, url_only_confidence_cap: URL_ONLY_CAP };
+  const summary = { outcome, searches: st.searches, results: st.results.length, search_errors: st.errors, accepted: ingested, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), evidence_basis: pv.basisCounts, pages_checked: pv.pages, applicability: appl, dropped_specs: droppedSpecs, conflicts, unverified, sensor_with_link: sensorWithLink, unknown_component: unknownComponent, preserved_classification: preserved, promotion_withheld: withheld, evidence_tiers: tierCounts(keptBasis, st.results.length), url_only_confidence_cap: URL_ONLY_CAP };
   return { outcome, summary, partIds: [...new Set(partIds)].slice(0, 40) };
 }
 const sourceType = (etype: string, kind: unknown) => etype === 'manufacturer' ? 'manufacturer' : etype === 'oem_doc' ? 'oem_doc' : ['retailer', 'forum', 'spec_database'].includes(String(kind)) ? String(kind) : 'other';
@@ -189,7 +207,7 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   const { accepted, rejected } = checkFindings(parsed ?? [], st);
   const pv = await verifyPages(ctx, accepted);
   const target = targetOf(inp.vehicle);
-  const ids: { id: string; dims: Record<string, any> }[] = []; let unverified = 0, droppedPrices = 0, ingested = 0, priceChanges = 0, excludedTgk = 0, linked = 0;
+  const ids: { id: string; dims: Record<string, any> }[] = []; let unverified = 0, droppedPrices = 0, ingested = 0, priceChanges = 0, excludedTgk = 0, linked = 0, preservedC = 0; const tierRows: { basis?: string | null }[] = [];
   const classes: Record<string, number> = { link_rod: 0, sensor_with_link: 0, unknown: 0 };
   for (const a of accepted) {
     const f = a.finding; const verified = a.basis === 'full_page';
@@ -204,6 +222,10 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
       component = cc.component; classes[component] = (classes[component] ?? 0) + 1;
     }
     if (!f.name) { rejected.push({ finding: f, reason: 'no product name' }); continue; }
+    if (cfg.functionField) {
+      const rel = assessSource({ url: a.sourceUrl, title: a.page?.title ?? null }, a.quote, target);
+      if (!rel.ok) { rejected.push({ finding: f, reason: `irrelevant source: ${rel.reason}` }); continue; }
+    }
     // Only a verified genuine link counts as a competitor. A sensor assembly, or a product whose class cannot be proven, is recorded for traceability but is restricted: no price, no dimensions, no fitment link.
     const genuine = component === 'link_rod' || !cfg.functionField;
     const trusted: string | null = await call(ctx.db, 'pi_trusted_domain', { domain: a.domain });
@@ -223,6 +245,8 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
       vehicle_ids: verified && genuine && fit?.level === 'confirmed' ? [inp.vehicle_id] : [] });
     if (verified && genuine && fit?.level === 'confirmed') linked++;
     if (comp.price_changed) priceChanges++;
+    if (comp.preserved_classification) preservedC++;
+    tierRows.push({ basis: a.basis });
     if (genuine) ids.push({ id: comp.id, dims });
     ingested++; if (!verified || !genuine) unverified++;
   }
@@ -234,14 +258,20 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   await call(ctx.db, 'pi_record_coverage', { vehicle_id: inp.vehicle_id, topic: 'competitors', outcome, project_id: c.project.id });
   if (outcome === 'search_failed') fail('search_failed', 'competitor search failed: ' + st.errors.join(','));
   if (outcome === 'source_unavailable') fail('source_unavailable', 'search service unavailable', 120);
-  return { outcome, output: { outcome, competitors: ingested, linked_to_target: linked, components: classes, evidence_basis: pv.basisCounts, pages_checked: pv.pages, excluded_tgk: excludedTgk, price_changes: priceChanges, dropped_prices: droppedPrices, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), search_errors: st.errors } };
+  return { outcome, output: { outcome, competitors: ingested, linked_to_target: linked, components: classes, preserved_classification: preservedC, evidence_tiers: tierCounts(tierRows, st.results.length), evidence_basis: pv.basisCounts, pages_checked: pv.pages, excluded_tgk: excludedTgk, price_changes: priceChanges, dropped_prices: droppedPrices, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), search_errors: st.errors } };
 }
 
 // ------------------------------------------------------------------------------------------------ cross-reference
 async function crossref(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   const cfg = categoryFor(await ctx.categorySlug());
   const mine: string[] = c.step.input.part_number_ids ?? [];
-  if (!mine.length) return { outcome: 'no_results', output: { note: 'no parts were found to cross-reference' } };
+  // Parts stored for this vehicle but not classified/applicable are NOT "no parts found".
+  let vehicleParts = 0; const vid: string | null = c.step.input.vehicle_id ?? null;
+  if (vid) { const vi: OppInputs = await call(ctx.db, 'pi_opportunity_inputs', { vehicle_id: vid }); const vps = vi.vehicle_parts.filter((x) => x.vehicle_id === vid); vehicleParts = vps.length;
+    for (const x of vps) if (x.component && x.component !== 'unknown' && !mine.includes(x.part_number_id)) mine.push(x.part_number_id); }
+  if (!mine.length) return vehicleParts > 0
+    ? { outcome: 'no_results', output: { note: 'No classified, applicable parts available for cross-reference.', stored_parts: vehicleParts, classified_parts: 0 } }
+    : { outcome: 'no_results', output: { note: 'no parts were found to cross-reference', stored_parts: 0 } };
   const inputs: OppInputs = await call(ctx.db, 'pi_opportunity_inputs', {});
   const ours = inputs.our_parts.map((o) => o.part_number_id);
   const rows: any[] = await call(ctx.db, 'pi_reuse_lookup', { part_number_ids: [...mine, ...ours] });
