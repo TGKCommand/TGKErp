@@ -27,4 +27,10 @@ expect_fail "commit rejected: verified application with no evidence" \
  "begin; insert into pi_applications (product_id,vehicle_id,position,status) values ('20000000-0000-0000-0000-000000000002','30000000-0000-0000-0000-000000000001','rear','verified_manufacturer'); commit;"
 expect_ok "commit accepted: application and its evidence in one transaction" \
  "begin; insert into pi_applications (id,product_id,vehicle_id,position,status) values ('71000000-0000-0000-0000-0000000000aa','20000000-0000-0000-0000-000000000002','30000000-0000-0000-0000-000000000001','rear','verified_manufacturer'); insert into pi_application_evidence values ('71000000-0000-0000-0000-0000000000aa','50000000-0000-0000-0000-000000000001','supports'); commit;"
+echo "--- research engine (TypeScript, mocked Anthropic, real Postgres)"
+psql -qX -d postgres -c "drop database if exists pi_test_engine" -c "create database pi_test_engine"
+PE="psql -qX -v ON_ERROR_STOP=1 -d pi_test_engine"
+$PE -f 00_supabase_stub.sql; for m in "$MIG" "$MIG2"; do PGOPTIONS="-c client_min_messages=warning" $PE -f "$m"; done
+if PI_TEST_DB=pi_test_engine node --experimental-strip-types --disable-warning=ExperimentalWarning --test --test-concurrency=1 engine/*.test.ts 2>&1 | tee /tmp/pi_engine_tests.log | grep -E "^(✔|✖|# (pass|fail))|not ok" ; then :; fi
+grep -q "^# fail 0" /tmp/pi_engine_tests.log || { echo "FAIL: engine tests"; fail=1; }
 [ "$fail" = 0 ] && echo "ALL TESTS PASSED" || { echo "SOME TESTS FAILED"; exit 1; }

@@ -216,7 +216,7 @@ begin
   update pi_projects set status = 'running' where id = pr.id and status = 'queued';
   return jsonb_build_object('step', to_jsonb(s), 'job', jsonb_build_object('id', j.id, 'project_id', j.project_id, 'owner_id', j.owner_id),
                             'project', jsonb_build_object('id', pr.id, 'title', pr.title, 'research_type', pr.research_type,
-                                       'category_id', pr.category_id, 'input', pr.input, 'depth', pr.depth));
+                                       'category_id', pr.category_id, 'category_slug', (select slug from pi_categories where id = pr.category_id), 'input', pr.input, 'depth', pr.depth));
 end $$;
 
 -- stale-result fence: only the worker that holds the CURRENT attempt may report on a step
@@ -378,7 +378,10 @@ end $$;
 create or replace function pi_ingest_evidence(p jsonb) returns jsonb language plpgsql as $$
 declare v_src uuid := nullif(p->>'source_id', '')::uuid; v_proj uuid := nullif(p->>'project_id', '')::uuid; e pi_evidence; v_prev timestamptz; v_fresh int;
 begin
-  if v_src is not null then select * into e from pi_evidence where source_id = v_src and pi_norm_txt(claim) = pi_norm_txt(p->>'claim') for update; end if;
+  if v_src is not null then select * into e from pi_evidence where source_id = v_src and pi_norm_txt(claim) = pi_norm_txt(p->>'claim') for update;
+  elsif p->>'evidence_type' = 'manual_note' then      -- notes without a web source (e.g. imported legacy records): same note = same evidence, so re-imports do not multiply rows
+    select * into e from pi_evidence where source_id is null and evidence_type = 'manual_note' and pi_norm_txt(claim) = pi_norm_txt(p->>'claim') for update;
+  end if;
   if e.id is not null then
     v_prev := e.retrieved_at;
     update pi_evidence set retrieved_at = now(), confidence = least(100, greatest(confidence, (p->>'confidence')::smallint)),
@@ -560,10 +563,11 @@ $$ select source_type from pi_trusted_domains where domain = lower(p->>'domain')
 -- ---------------------------------------------------------------------------------------- reuse: what do we already know, from where, and how old is it
 create or replace function pi_reuse_lookup(p jsonb) returns jsonb language plpgsql stable as $$
 declare v_norms text[] := coalesce((select array_agg(pi_norm_pn(x)) from jsonb_array_elements_text(coalesce(p->'part_numbers', '[]'::jsonb)) x where pi_norm_pn(x) is not null), '{}');
+        v_ids uuid[] := coalesce((select array_agg(x::uuid) from jsonb_array_elements_text(coalesce(p->'part_number_ids', '[]'::jsonb)) x), '{}');
         v_out jsonb;
 begin
   select coalesce(jsonb_agg(jsonb_build_object(
-      'part_number_id', pn.id, 'number', pn.number, 'kind', pn.kind, 'lifecycle', pn.lifecycle, 'superseded_by', pn.superseded_by,
+      'part_number_id', pn.id, 'number', pn.number, 'kind', pn.kind, 'lifecycle', pn.lifecycle, 'superseded_by', pn.superseded_by, 'supersession_evidence_id', pn.supersession_evidence_id,
       'specs', (select coalesce(jsonb_agg(jsonb_build_object('spec_key', cs.spec_key, 'value_num', cs.value_num, 'value_text', cs.value_text, 'unit', cs.unit,
                    'evidence_id', e.id, 'confidence', e.confidence, 'evidence_type', e.evidence_type, 'source_url', s.url, 'source_title', s.title,
                    'retrieved_at', e.retrieved_at, 'age_days', extract(day from now() - e.retrieved_at),
@@ -573,7 +577,7 @@ begin
                     from pi_vehicle_parts vp join pi_vehicles v on v.id = vp.vehicle_id where vp.part_number_id = pn.id),
       'conflicts', (select coalesce(jsonb_agg(c.spec_key), '[]'::jsonb) from pi_spec_conflicts c where c.part_number_id = pn.id)
     )), '[]'::jsonb) into v_out
-    from pi_part_numbers pn where pn.number_norm = any (v_norms);
+    from pi_part_numbers pn where pn.number_norm = any (v_norms) or pn.id = any (v_ids);
   return v_out;
 end $$;
 
@@ -587,6 +591,13 @@ begin
                          'input', jsonb_build_object('source_ids', to_jsonb(v_ids))));
   return r || jsonb_build_object('sources', cardinality(v_ids));
 end $$;
+
+-- part numbers whose stored specs came from the given sources: what a refresh job needs to look up again
+create or replace function pi_refresh_targets(p jsonb) returns jsonb language sql stable as $$
+  select coalesce(jsonb_agg(distinct jsonb_build_object('number', pn.number, 'kind', pn.kind)), '[]'::jsonb)
+    from pi_component_specs cs join pi_evidence e on e.id = cs.evidence_id join pi_part_numbers pn on pn.id = cs.part_number_id
+   where e.source_id in (select (x)::uuid from jsonb_array_elements_text(coalesce(p->'source_ids', '[]'::jsonb)) x)
+$$;
 
 -- ---------------------------------------------------------------------------------------- admin approval (atomic status + append-only record)
 create or replace function pi_set_verification(p jsonb) returns jsonb language plpgsql as $$
@@ -650,7 +661,7 @@ do $$ declare f text; begin
     'pi_complete_step(jsonb)', 'pi_fail_step(jsonb)', 'pi_defer_step(jsonb)', 'pi_log_event(jsonb)', 'pi_item(uuid,text,uuid,text)', 'pi_ingest_manufacturer(text,text)',
     'pi_ingest_source(jsonb)', 'pi_ingest_evidence(jsonb)', 'pi_ingest_part(jsonb)', 'pi_ingest_vehicle(jsonb)', 'pi_ingest_product(jsonb)', 'pi_ingest_spec(jsonb)',
     'pi_ingest_vehicle_part(jsonb)', 'pi_ingest_crossref(jsonb)', 'pi_ingest_competitor(jsonb)', 'pi_ingest_competitor_link(jsonb)', 'pi_record_coverage(jsonb)',
-    'pi_trusted_domain(jsonb)', 'pi_reuse_lookup(jsonb)', 'pi_opportunity_inputs(jsonb)', 'pi_ingest_opportunity(jsonb)'] loop
+    'pi_trusted_domain(jsonb)', 'pi_reuse_lookup(jsonb)', 'pi_refresh_targets(jsonb)', 'pi_opportunity_inputs(jsonb)', 'pi_ingest_opportunity(jsonb)'] loop
     execute format('revoke all on function %s from public, anon, authenticated', f);
     if exists (select 1 from pg_roles where rolname = 'service_role') then execute format('grant execute on function %s to service_role', f); end if;
   end loop;

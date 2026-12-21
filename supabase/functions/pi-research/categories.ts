@@ -1,0 +1,51 @@
+// Category configuration. The engine is generic; a category only supplies prompts, which spec keys exist, which of them
+// decide compatibility, and (for lowering links) the rule that keeps ride-height links apart from headlight links.
+
+export interface SpecKey { key: string; unit: string | null; numeric: boolean; tolerance?: number }
+export interface CategoryConfig {
+  slug: string; label: string;
+  specKeys: SpecKey[];
+  criticalKeys: string[];          // a mismatch on any of these means "not compatible"
+  requiredKeys: string[];          // all of these must be known and equal on both sides for a direct interchange
+  functionField?: { field: string; allowed: string[]; description: string };   // findings outside `allowed` are rejected, never merged
+  oemPrompt: (v: VehicleQuery, numbers: string[]) => string;
+  competitorPrompt: (v: VehicleQuery) => string;
+}
+export interface VehicleQuery { make: string; model: string; chassis_code?: string | null; year_from?: number | null; year_to?: number | null; suspension_system?: string | null; region?: string | null }
+
+const vehicleText = (v: VehicleQuery) =>
+  `${v.make} ${v.model}${v.chassis_code ? ' (' + v.chassis_code + ')' : ''}${v.year_from ? ' ' + v.year_from : ''}${v.year_to && v.year_to !== v.year_from ? '-' + v.year_to : ''}${v.region ? ' ' + v.region + ' market' : ''}`;
+
+const JSON_RULES = `Return your final answer as ONE json code block: {"findings":[...]}. Rules: every finding needs "source_url" (a page you actually found with the search tool) and "quote" (exact words copied from that page that contain the number or part number you report). If you cannot find something, return fewer findings or an empty array. NEVER estimate, infer or fill gaps. Do not report a value that is not in the quote.`;
+
+export const LOWERING_LINKS: CategoryConfig = {
+  slug: 'air-suspension-lowering-links',
+  label: 'Air suspension lowering links (ride-height sensor links)',
+  specKeys: [
+    { key: 'length_mm', unit: 'mm', numeric: true, tolerance: 0.5 },
+    { key: 'thread', unit: null, numeric: false },
+    { key: 'end_fitting', unit: null, numeric: false },
+    { key: 'rod_diameter_mm', unit: 'mm', numeric: true, tolerance: 0.2 },
+    { key: 'hole_dia_mm', unit: 'mm', numeric: true, tolerance: 0.2 },
+    { key: 'ball_stud_dia_mm', unit: 'mm', numeric: true, tolerance: 0.2 },
+    { key: 'sensor_type', unit: null, numeric: false },
+  ],
+  criticalKeys: ['length_mm', 'thread', 'end_fitting', 'rod_diameter_mm', 'hole_dia_mm', 'ball_stud_dia_mm', 'sensor_type'],
+  requiredKeys: ['length_mm', 'end_fitting'],
+  functionField: { field: 'link_function', allowed: ['ride_height_sensor'], description: 'ride-height sensor link between the axle/control arm and the body height sensor' },
+  oemPrompt: (v, numbers) => `Find the OEM ride-height SENSOR links (the rod between the suspension and the body-height sensor of the air suspension) for: ${vehicleText(v)}. ` +
+    (numbers.length ? `Also look up these known part numbers: ${numbers.join(', ')}. ` : '') +
+    `Report for each: part_number, manufacturer, part_kind ("oem" or "aftermarket"), position ("front"/"rear"/"left"/"right"/"unspecified"), link_function (must be "ride_height_sensor"; use "headlight_leveling" for headlight-aim sensor links so they can be excluded), specs {length_mm, thread, end_fitting, rod_diameter_mm, hole_dia_mm, ball_stud_dia_mm, sensor_type} (only those stated in the quote), superseded_by (only if the page says so), source_kind ("retailer"|"forum"|"spec_database"|"other"), source_url, quote. ${JSON_RULES}`,
+  competitorPrompt: (v) => `Find aftermarket adjustable or lowering ride-height sensor links (air suspension) sold by other companies for: ${vehicleText(v)}. Ignore headlight-leveling links. Report: name, manufacturer, part_number, price (number, only if shown), currency, fits_vehicle (true only if the page lists this vehicle), claimed_fitment (page's own words), adjustability, materials, dimensions {length_mm, ...} (only if stated), source_url, quote. ${JSON_RULES}`,
+};
+
+export const GENERIC: CategoryConfig = {
+  slug: 'generic', label: 'Generic parts research',
+  specKeys: [{ key: 'length_mm', unit: 'mm', numeric: true, tolerance: 0.5 }, { key: 'thread', unit: null, numeric: false }],
+  criticalKeys: ['length_mm', 'thread'], requiredKeys: ['length_mm'],
+  oemPrompt: (v, numbers) => `Find OEM and aftermarket part numbers and dimensions for the part type the user names, for: ${vehicleText(v)}. ${numbers.length ? 'Known numbers: ' + numbers.join(', ') + '. ' : ''}Report part_number, manufacturer, part_kind, position, specs (only stated in the quote), source_kind, source_url, quote. ${JSON_RULES}`,
+  competitorPrompt: (v) => `Find competitor products for: ${vehicleText(v)}. Report name, manufacturer, part_number, price (only if shown), currency, fits_vehicle, dimensions, source_url, quote. ${JSON_RULES}`,
+};
+
+export function categoryFor(slug: string | null | undefined): CategoryConfig { return slug === LOWERING_LINKS.slug ? LOWERING_LINKS : GENERIC; }
+export const SYSTEM_PROMPT = 'You are a careful automotive parts researcher for a performance-parts company. You use the web search tool and report only what the sources say. You never guess part numbers, dimensions, prices or fitment. When sources disagree or you cannot find something, you say so by omitting it.';
