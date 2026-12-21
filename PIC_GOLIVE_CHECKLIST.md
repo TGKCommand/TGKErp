@@ -89,3 +89,15 @@ Order: database (3), secrets (5), function (4b), scheduler (6), THEN the fronten
 ## 9. What needs your approval
 
 Everything that changes production: the 8 migrations (3), both secrets (5), the production function deploy (4b), enabling extensions and the cron job (6), each merge (7), and the decision about the stray ERP `index.html` change (blocker 4). Also needed from you now, not production: the sandbox deploy command in 4a.
+
+## 8. Legacy data import into production (**[APPROVAL]**, after section 3, before or after the frontend; independent of the scheduler)
+
+Prerequisite: the sandbox run of `import_legacy_sandbox.sh` was reconciled and Jon has approved (see `PIC_LEGACY_RECONCILIATION_REPORT.md`).
+
+In the PRODUCTION SQL editor, run the full contents of `supabase/pi-release/legacy_import.sql` (creates only `pi_legacy_*` functions; reads `workspace` with SELECT only), then:
+```sql
+select pi_legacy_import_workspace();
+select pi_legacy_reconcile();
+```
+Expected (matches the replica proof): raw records 634 accounted for (SKUs 13, link dashboard 133, mapper 14 groups + 59 members, motor mounts 83 OE + 391 fit), `raw_payload_mismatches` 0, evidence/specs unchanged, every non-unverified count 0. A second run reports "already imported (identical content)". Rollback: `rollback_production.sql` removes the imported `pi_*` data with the rest of PIC; `workspace` is never written.
+Files: `production_core_8.sql` (+ `.sha256` manifest) is the 8 core migrations in one paste; `scheduler_production.sql` is section 6.
