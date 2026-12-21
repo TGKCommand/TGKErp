@@ -33,7 +33,7 @@ and no secret is ever pasted into chat: each secret is set by you in the dashboa
 4. Usage tracking: the Anthropic console (Usage) is the source of truth for spend; the function caps itself at `PI_RATE_PER_MIN` calls and `max_uses` 5 searches per request.
 
 ## 3. Importing the legacy records (after you export them - see EXPORT_SPEC.md)
-`SANDBOX_URL=... SANDBOX_SERVICE_KEY=... node --experimental-strip-types supabase/pi-sandbox/import_legacy.ts tgk_llv_v1=llv.json tgk_skus_v1=skus.json tgk_mapper_v2=mapper.json tgk_mm_v1=mm.json`
+`SANDBOX_URL=... SANDBOX_SERVICE_KEY=... node --experimental-strip-types supabase/pi-sandbox/run_sandbox.ts import tgk_llv_v1=llv.json tgk_skus_v1=skus.json tgk_mapper_v2=mapper.json tgk_mm_v1=mm.json`
 Refuses production, keeps raw records with original ids, reports duplicates and conflicts, maps only the lowering-link dashboard into the knowledge base (unverified, headlight records excluded). Run it in your own shell, or send me the files and I will run it once I can reach the sandbox.
 
 ## 4. Scheduler validation run-book (sandbox)

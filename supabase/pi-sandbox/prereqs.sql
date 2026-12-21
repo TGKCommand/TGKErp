@@ -7,3 +7,8 @@ create table if not exists public.profiles (
 grant select on public.profiles to authenticated;
 -- After signing up two test users in the sandbox (Authentication > Users), make one an administrator and one ordinary staff:
 --   insert into public.profiles (id, email, role) values ('<admin-user-uuid>', 'admin@example.test', 'admin'), ('<staff-user-uuid>', 'staff@example.test', 'warehouse');
+
+-- Sandbox marker: the runner refuses any database where this function is missing. NEVER create it on production.
+create or replace function public.pi_is_sandbox(p jsonb default null) returns boolean language sql immutable as $$ select true $$;
+revoke all on function public.pi_is_sandbox(jsonb) from public, anon, authenticated;
+grant execute on function public.pi_is_sandbox(jsonb) to service_role;

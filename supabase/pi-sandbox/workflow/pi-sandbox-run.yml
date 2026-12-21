@@ -1,45 +1,75 @@
-# Put this file in a PRIVATE repo (suggested name: TGKPiSandbox) at .github/workflows/pi-sandbox-run.yml.
-# It runs the Parts Intelligence runner from the TGKErp feature branch against your SANDBOX Supabase only.
-# Repo secrets to create in the private repo: SANDBOX_URL, SANDBOX_SERVICE_KEY, SANDBOX_OWNER_ID, ANTHROPIC_API_KEY (restricted key). Never paste them in chat.
+# Put this file in a PRIVATE repo (TGKPiSandbox) at .github/workflows/pi-sandbox-run.yml.  Runs Parts Intelligence research against the SANDBOX only.
+# Security design:
+#  * Manual only (workflow_dispatch). No push, pull_request or schedule triggers, so nobody can start it by opening a PR or pushing.
+#  * Secrets live in a GitHub *Environment* named `pi-sandbox` (set "Required reviewers" = you), and only the `research` job can read them.
+#  * `research` has NO write permission to the repo. `publish` has write permission but NO secrets.
+#  * The code that runs with secrets is a commit SHA you choose, verified to be on the feature branch. No floating branch.
+#  * The sandbox guard runs before any database call. Production ref is refused. Nothing prints env vars.
+#  * Output is sanitized (no legacy/ERP data) and scanned for key-shaped text before it can be committed. Artifacts live 1 day.
+#  * No legacy or ERP data is ever stored in this repo. Imports are run on your own computer (see OPERATOR_CHECKLIST.md).
 name: pi-sandbox-run
 on:
   workflow_dispatch:
     inputs:
-      action: { description: 'verify | research | import', required: true, default: research }
-      request: { description: 'research: path of the request json in this repo (requests/NAME.json). import: leave blank', required: false }
-  push:
-    paths: ['requests/**.json', 'exports/**.json']
-permissions: { contents: write }
-concurrency: pi-sandbox
+      action: { description: 'verify or research', required: true, type: choice, options: [verify, research] }
+      request: { description: 'research only: path of the request file, e.g. requests/test_a.json', required: false }
+      code_sha: { description: 'Full 40-character commit SHA of TGKErp feature/parts-intelligence-center that you approved', required: true }
+permissions: {}
+concurrency: { group: pi-sandbox, cancel-in-progress: false }
 jobs:
-  run:
+  research:
     runs-on: ubuntu-latest
     timeout-minutes: 70
+    environment: pi-sandbox
+    permissions: { contents: read }
+    env:
+      SANDBOX_URL: ${{ secrets.SANDBOX_URL }}
+      SANDBOX_REF: ${{ vars.SANDBOX_REF }}
+      SANDBOX_SERVICE_KEY: ${{ secrets.SANDBOX_SERVICE_KEY }}
+      SANDBOX_OWNER_ID: ${{ secrets.SANDBOX_OWNER_ID }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      ACTION: ${{ inputs.action }}
+      REQUEST: ${{ inputs.request }}
+      CODE_SHA: ${{ inputs.code_sha }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with: { repository: TGKCommand/TGKErp, ref: feature/parts-intelligence-center, path: tgkerp }
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
+        with: { persist-credentials: false }
+      - name: Fetch approved code
+        run: |
+          set -eu
+          printf '%s' "$CODE_SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo "code_sha must be a full 40-character SHA"; exit 1; }
+          git clone --quiet https://github.com/TGKCommand/TGKErp.git tgkerp
+          git -C tgkerp fetch --quiet origin feature/parts-intelligence-center
+          git -C tgkerp merge-base --is-ancestor "$CODE_SHA" origin/feature/parts-intelligence-center || { echo "that SHA is not on feature/parts-intelligence-center"; exit 1; }
+          git -C tgkerp checkout --quiet "$CODE_SHA"
+      - name: Install Node 22
+        run: npx --yes node@22 --version >/dev/null && echo "node ready"
+      - name: Sandbox guard (runs before any database call)
+        run: npx --yes node@22 --experimental-strip-types tgkerp/supabase/pi-sandbox/guard.ts
+      - name: Repo safety check
+        run: bash tgkerp/supabase/pi-sandbox/check_repo_safety.sh . && bash tgkerp/supabase/pi-sandbox/check_repo_safety.sh tgkerp
       - name: Run
-        env:
-          SANDBOX_URL: ${{ secrets.SANDBOX_URL }}
-          SANDBOX_SERVICE_KEY: ${{ secrets.SANDBOX_SERVICE_KEY }}
-          SANDBOX_OWNER_ID: ${{ secrets.SANDBOX_OWNER_ID }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          ACTION: ${{ github.event.inputs.action || (github.event_name == 'push' && 'auto') }}
-          REQUEST: ${{ github.event.inputs.request }}
         run: |
-          mkdir -p results
-          R="node --experimental-strip-types tgkerp/supabase/pi-sandbox/run_sandbox.ts"
-          if [ "$ACTION" = "import" ] || { [ "$ACTION" = "auto" ] && ls exports/*.json >/dev/null 2>&1 && [ ! -f .skip-import ]; }; then
-            ARGS=""; for k in tgk_llv_v1 tgk_skus_v1 tgk_mapper_v2 tgk_mm_v1; do [ -f exports/$k.json ] && ARGS="$ARGS $k=exports/$k.json"; done
-            [ -n "$ARGS" ] && $R import results/import_$(date +%s).json $ARGS
+          set -eu; mkdir -p results
+          N="npx --yes node@22 --experimental-strip-types"
+          if [ "$ACTION" = "verify" ]; then $N tgkerp/supabase/pi-sandbox/verify_anthropic.ts > results/verify.json; fi
+          if [ "$ACTION" = "research" ]; then
+            case "$REQUEST" in requests/*.json) ;; *) echo "request must be requests/<name>.json"; exit 1;; esac
+            $N tgkerp/supabase/pi-sandbox/run_sandbox.ts research "$REQUEST" "results/$(basename "$REQUEST" .json).result.json"
           fi
-          if [ "$ACTION" = "verify" ]; then node --experimental-strip-types tgkerp/supabase/pi-sandbox/verify_anthropic.ts > results/verify_$(date +%s).json; fi
-          if [ "$ACTION" = "research" ]; then $R research "$REQUEST" "results/$(basename "$REQUEST" .json).result.json"; fi
-          if [ "$ACTION" = "auto" ]; then for f in $(git diff --name-only HEAD~1 HEAD -- 'requests/*.json' 2>/dev/null); do $R research "$f" "results/$(basename "$f" .json).result.json"; done; fi
-      - name: Save results to this private repo
+      - uses: actions/upload-artifact@v4
+        with: { name: pi-results, path: results/*.json, retention-days: 1, if-no-files-found: error }
+  publish:
+    needs: research
+    runs-on: ubuntu-latest
+    permissions: { contents: write }          # no secrets are available to this job
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: pi-results, path: results }
+      - name: Scan for secrets, then commit sanitized results only
         run: |
+          set -eu
+          if grep -rEq 'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.|sk-ant-[A-Za-z0-9_-]{8,}|sb_secret_' results; then echo "secret-shaped text found in results; nothing committed"; exit 1; fi
           git config user.name "pi-sandbox-runner"; git config user.email "pi-sandbox-runner@users.noreply.github.com"
-          git add results; git diff --cached --quiet || { git commit -m "sandbox results"; git push; }
+          git add results; git diff --cached --quiet || { git commit -m "sandbox results (sanitized)"; git push; }
