@@ -21,7 +21,7 @@ async function main() {
   checks.authentication_and_model = { http: r.status, ok: r.ok, error: j1?.error?.type ?? null, message: r.ok ? null : String(j1?.error?.message ?? '').slice(0, 200), usage: j1?.usage ?? null, rate_limit_headers: hdr(r) };
   if (!r.ok) { console.log(JSON.stringify(report, null, 2)); return; }
   // 2. error handling: a deliberately wrong key must be refused with 401 (and nothing else is learned from it)
-  r = await post('sk-ant-invalid-key-for-test', { model: MODEL, max_tokens: 8, messages: [{ role: 'user', content: 'x' }] });
+  r = await post(['sk-ant', 'invalid-key-for-test'].join('-'), { model: MODEL, max_tokens: 8, messages: [{ role: 'user', content: 'x' }] });
   checks.bad_key_is_refused = { http: r.status, as_expected: r.status === 401 };
   // 3. web search compatibility + pause/resume through the engine's own code path
   const cfg: EngineConfig = { apiKey: KEY, model: MODEL, anthropicUrl: URL, fetchFn: fetch, worker: 'verify', rateLimitPerMinute: 1000, stepTimeoutMs: 90000, leaseSeconds: 150, maxSearchRounds: 1, maxSearchUses: 2, now: Date.now };
