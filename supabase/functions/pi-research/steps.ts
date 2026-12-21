@@ -109,14 +109,14 @@ async function ingestPartFindings(ctx: Ctx, c: ClaimedStep, st: SearchState, o: 
       if (k.numeric) { const n = Number(val); if (Number.isFinite(n) && numberInQuote(n, a.quote)) specs.push({ key: k.key, num: n, text: null, unit: k.unit }); else droppedSpecs++; }
       else if (alnum(String(val)).length >= 2 && alnum(a.quote).includes(alnum(String(val)))) specs.push({ key: k.key, num: null, text: String(val), unit: null }); else droppedSpecs++;
     }
-    const claim = `${number}${f.position ? ' (' + f.position + ')' : ''}: ` + (specs.length ? specs.map((s) => `${s.key}=${s.num ?? s.text}`).join(', ') : 'listed in source');
+    const claim = `${number}${f.position ? ' (' + String(f.position) + ')' : ''}: ` + (specs.length ? specs.map((s) => `${s.key}=${s.num ?? s.text}`).join(', ') : 'listed in source');
     const ev = await call(ctx.db, 'pi_ingest_evidence', { source_id: src.id, project_id: c.project.id, evidence_type: etype, claim, quote: a.quote, confidence: conf, extracted: { specs, position: f.position ?? null, mode: a.mode } });
     const supersede = a.mode === 'quote_verified' && f.superseded_by && alnum(a.quote).includes(alnum(String(f.superseded_by)));
     const part = await call(ctx.db, 'pi_ingest_part', { number, kind: f.part_kind, manufacturer: f.manufacturer ?? null, manufacturer_kind: f.part_kind, project_id: c.project.id,
                                                        ...(supersede ? { superseded_by_number: f.superseded_by, supersession_evidence_id: ev.id } : {}) });
     if (part.supersession_conflict) conflicts++;
     partIds.push(part.id);
-    if (o.vehicleId) await call(ctx.db, 'pi_ingest_vehicle_part', { vehicle_id: o.vehicleId, part_number_id: part.id, position: f.position ?? 'unspecified' });
+    if (o.vehicleId) await call(ctx.db, 'pi_ingest_vehicle_part', { vehicle_id: o.vehicleId, part_number_id: part.id, position: normPosition(f.position) });
     for (const s of specs) {
       const r = await call(ctx.db, 'pi_ingest_spec', { part_number_id: part.id, spec_key: s.key, value_num: s.num, value_text: s.text, unit: s.unit, evidence_id: ev.id, project_id: c.project.id });
       if (r.conflict) conflicts++;
@@ -207,3 +207,10 @@ async function opportunity(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
 }
 
 async function report(_ctx: Ctx, c: ClaimedStep): Promise<StepResult> { return { outcome: 'completed', output: { project: c.project.id, finished: true } }; }
+
+const POSITIONS = ['front', 'rear', 'front_left', 'front_right', 'rear_left', 'rear_right', 'all', 'unspecified'];
+/** The model's wording ("Front Left", "front-left") -> a stored position. Anything the database does not allow ("left" alone, free text) becomes 'unspecified' rather than failing the step. */
+export function normPosition(p: unknown): string {
+  const v = String(p ?? '').toLowerCase().trim().replace(/[\s-]+/g, '_');
+  return POSITIONS.includes(v) ? v : 'unspecified';
+}

@@ -120,3 +120,10 @@ test('grounding helpers: numbers must occur in the quote as whole numbers; findi
   const r = checkFindings([{ source_url: 'https://www.a.example/p', quote: 'twelve chars or more here' }, { source_url: 'https://b.example', quote: 'twelve chars or more here' }, { source_url: 'https://a.example/p', quote: 'short' }], st);
   assert.equal(r.accepted.length, 1); assert.equal(r.rejected.length, 2);
 });
+
+import { normPosition } from '../../../functions/pi-research/steps.ts';
+test('normPosition: model wording maps to allowed positions; anything else is unspecified', () => {
+  assert.equal(normPosition('Front Left'), 'front_left'); assert.equal(normPosition('rear-right'), 'rear_right'); assert.equal(normPosition('front'), 'front');
+  for (const bad of ['left', 'driver side', '', null, undefined, 'ALL AXLES']) assert.equal(normPosition(bad), 'unspecified');
+  assert.equal(normPosition('ALL'), 'all');
+});
