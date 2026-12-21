@@ -5,7 +5,7 @@ import type { EngineConfig, Outcome } from './types.ts';
 import { StepError, StepDefer } from './types.ts';
 
 export interface ResultRef { url: string; title: string }
-export interface Citation { url: string; cited_text: string }
+export interface Citation { url: string; cited_text: string; title?: string }
 export interface SearchState {
   messages: any[]; results: ResultRef[]; citations: Citation[]; searches: number; errors: string[]; rounds: number; text: string;
 }
@@ -53,7 +53,7 @@ function absorb(st: SearchState, data: any) {
       else if (b.content?.type === 'web_search_tool_result_error') st.errors.push(String(b.content.error_code ?? 'unknown'));
     } else if (b.type === 'text') {
       st.text += (st.text ? '\n' : '') + (b.text ?? '');
-      for (const c of b.citations ?? []) if (c.url && c.cited_text) st.citations.push({ url: c.url, cited_text: c.cited_text });
+      for (const c of b.citations ?? []) if (c.url && c.cited_text) st.citations.push({ url: c.url, cited_text: c.cited_text, title: c.title ?? '' });
     }
   }
 }
@@ -118,8 +118,12 @@ const CAPS: Record<string, number> = { manufacturer: 85, oem_doc: 85, retailer: 
 export const URL_ONLY_CAP = 40;
 export function evidenceTypeFor(mode: Mode, trusted: string | null, claimedKind: unknown): string {
   if (mode === 'url_only') return 'ai_summary';
+  // The domain decides what kind of source it is, never the model's claim. A retailer domain is always "retailer" evidence, whatever the page or the model says.
   if (trusted === 'manufacturer' || trusted === 'oem_doc') return trusted;
-  return ['retailer', 'forum', 'spec_database'].includes(String(claimedKind)) ? String(claimedKind) : 'ai_summary';
+  if (trusted === 'oem_catalog') return 'oem_doc';
+  if (trusted === 'retailer') return 'retailer';
+  if (trusted === 'spec_database') return 'spec_database';
+  return ['retailer', 'forum', 'spec_database'].includes(String(claimedKind)) ? String(claimedKind) : 'ai_summary';   // an untrusted domain can never be manufacturer / OEM documentation
 }
 export function confidenceFor(mode: Mode, evidenceType: string, claimed: unknown): number {
   const cap = mode === 'url_only' ? URL_ONLY_CAP : (CAPS[evidenceType] ?? 55);
@@ -149,7 +153,49 @@ export function quoteIsCited(quote: string, url: string, citations: { url: strin
   return pieces.every((p) => cited.includes(p));
 }
 
-/** Headlight-leveling pages are never ride-height links, whatever the model labelled them. Checked on the quote, the URL and the page title. */
-export function isHeadlightText(...texts: (string | undefined | null)[]): boolean {
-  return /head\s?(light|lamp)|leuchtweite|scheinwerfer|light[\s-]*level|lwr\b|headlamp/i.test(texts.filter(Boolean).join(' '));
+/** Headlight / lighting pages are never ride-height links, whatever the model labelled them. */
+export const HEADLIGHT_RE = /head\s?(light|lamp)|leuchtweite|scheinwerfer|light[\s-]*level|\blwr\b|xenon|auto[\s-]?level(l)?ing[\s-]+(kit|sensor)|adaptive[\s-]+(front|light)|\bafs\b|lighting|lichtsensor|beam[\s-]*(level|aim|height)/i;
+export function isHeadlightText(...texts: (string | undefined | null)[]): boolean { return HEADLIGHT_RE.test(texts.filter(Boolean).join(' ')); }
+
+/** Checks the search-result title, the source page's own title (from the citations), the URL and the quote. Returns which of them is lighting-related, or [] when none is.
+ *  A quote that says "suspension height sensor" does not rescue a page whose URL or title is about headlight / xenon leveling. */
+export function headlightFields(st: { results: ResultRef[]; citations: Citation[] }, url: string, quote: string): string[] {
+  const k = urlKey(url); const hit: string[] = [];
+  const resultTitles = st.results.filter((r) => urlKey(r.url) === k).map((r) => r.title);
+  const pageTitles = st.citations.filter((c) => urlKey(c.url) === k).map((c) => c.title ?? '');
+  if (resultTitles.some((t) => HEADLIGHT_RE.test(t))) hit.push('search result title');
+  if (pageTitles.some((t) => HEADLIGHT_RE.test(t))) hit.push('page title');
+  let decoded = url; try { decoded = decodeURIComponent(url); } catch { /* keep the raw URL */ }
+  if (HEADLIGHT_RE.test(decoded) || HEADLIGHT_RE.test(url)) hit.push('URL');
+  if (HEADLIGHT_RE.test(quote)) hit.push('quote');
+  return hit;
+}
+
+// ------------------------------------------------------------------------------------------- component classification
+export const COMPONENTS = ['link_rod', 'sensor_with_link', 'sensor_only', 'unknown'] as const;
+export type Component = typeof COMPONENTS[number];
+export const UNKNOWN_COMPONENT_CAP = 30;       // a part whose component class is unknown stays unverified: low confidence, no dimensions, never used for scoring or cross-reference
+const SENSOR_RE = /sensor|geber|niveau|level\s+sensor|height\s+sensor/i;
+const LINK_WORD_RE = /\blinks?\b|\blinkages?\b|\brods?\b|coupling|gest[aä]nge|koppelstange|verbindungsstange|\blever\b|\bstay\b/i;
+const SENSOR_ASSEMBLY_RE = /sensor[^.;|]{0,50}(?:\b(?:with|incl\w*|and|mit)\b\.?|[&+])[^.;|]{0,40}(link|rod|coupling|gest[aä]nge|stange)|(niveau|level|height)[\s-]*sensor\s+(assembly|kit)|sensor\s*(assembly|\/\s*link)|geber\s+mit\s+(gest[aä]nge|stange)/i;
+
+/** Decide the component class. The model's label is only a claim: it is checked against the words of the quote, titles and URL, and can only be downgraded, never upgraded.
+ *  - a coupling rod on a sensor assembly does not make it a lowering link (that is sensor_with_link)
+ *  - a "link" label needs link / rod words in the text and no sensor-assembly wording
+ *  - a "sensor with link" label needs link / rod words in the text, otherwise the class is unknown
+ *  - anything missing, invalid or unprovable is "unknown" and stays unverified */
+export function classifyComponent(modelValue: unknown, ...texts: (string | undefined | null)[]): { component: Component; note: string } {
+  const claimed = COMPONENTS.includes(modelValue as Component) ? (modelValue as Component) : 'unknown';
+  const t = texts.filter(Boolean).join(' ');
+  const hasSensor = SENSOR_RE.test(t), hasLink = LINK_WORD_RE.test(t), assembly = SENSOR_ASSEMBLY_RE.test(t);
+  if (claimed === 'unknown') return { component: 'unknown', note: modelValue == null || modelValue === '' ? 'no component classification given' : 'component classification not recognised' };
+  if (claimed === 'sensor_only') return { component: 'sensor_only', note: 'classified as a sensor without a link' };
+  if (claimed === 'link_rod') {
+    if (assembly) return { component: 'sensor_with_link', note: 'labelled a link, but the text describes a sensor assembly that includes a link; a coupling rod does not make it a lowering link' };
+    if (!hasLink) return { component: hasSensor ? 'sensor_only' : 'unknown', note: hasSensor ? 'labelled a link, but the text describes a sensor and mentions no link or rod' : 'labelled a link, but the text never mentions a link or rod' };
+    return { component: 'link_rod', note: 'link or rod named in the text' };
+  }
+  // sensor_with_link
+  if (!hasLink && !assembly) return { component: 'unknown', note: 'labelled sensor-with-link, but the text mentions no link or rod, so this cannot be confirmed' };
+  return { component: 'sensor_with_link', note: 'sensor assembly with a link or rod named in the text' };
 }

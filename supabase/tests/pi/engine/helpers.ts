@@ -31,12 +31,12 @@ export const db: Db = {
 
 // ---- Anthropic stand-in
 export interface Req { body: any }
-export function ok(o: { results?: { url: string; title: string }[]; text?: string; citations?: { url: string; cited_text: string }[]; searches?: number; stop?: string; error?: string } = {}): Response {
+export function ok(o: { results?: { url: string; title: string }[]; text?: string; citations?: { url: string; cited_text: string; title?: string }[]; searches?: number; stop?: string; error?: string } = {}): Response {
   const content: any[] = [];
   for (let i = 0; i < (o.searches ?? 1); i++) content.push({ type: 'server_tool_use', id: 'srv' + i, name: 'web_search', input: { query: 'q' } });
   if (o.error) content.push({ type: 'web_search_tool_result', tool_use_id: 'srv0', content: { type: 'web_search_tool_result_error', error_code: o.error } });
   else content.push({ type: 'web_search_tool_result', tool_use_id: 'srv0', content: (o.results ?? []).map((r) => ({ type: 'web_search_result', url: r.url, title: r.title, page_age: null, encrypted_content: 'x' })) });
-  content.push({ type: 'text', text: o.text ?? '', citations: (o.citations ?? []).map((c) => ({ type: 'web_search_result_location', url: c.url, title: '', cited_text: c.cited_text, encrypted_index: 'x' })) });
+  content.push({ type: 'text', text: o.text ?? '', citations: (o.citations ?? []).map((c) => ({ type: 'web_search_result_location', url: c.url, title: c.title ?? '', cited_text: c.cited_text, encrypted_index: 'x' })) });
   return new Response(JSON.stringify({ id: 'msg', type: 'message', role: 'assistant', content, stop_reason: o.stop ?? 'end_turn', usage: {} }), { status: 200, headers: { 'content-type': 'application/json' } });
 }
 export const httpErr = (status: number, body = '{"error":"x"}', headers: Record<string, string> = {}) => new Response(body, { status, headers });

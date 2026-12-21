@@ -6,7 +6,7 @@ import { ok, scripted, findingsText, cfg, db, sql, asUser, seed, STAFF } from '.
 before(seed);
 test('runner functions: start on behalf of a named staff user; non-staff refused; report carries sources and quotes', async () => {
   const q = 'Audi 4H0 616 571 Z height sensor link, length 155 mm, ball socket end';
-  const f = { part_number: '4H0 616 571 Z', part_kind: 'oem', manufacturer: 'Audi', position: 'front', link_function: 'ride_height_sensor', specs: { length_mm: 155 }, source_kind: 'retailer', source_url: 'https://parts.example/z', quote: q };
+  const f = { part_number: '4H0 616 571 Z', part_kind: 'oem', manufacturer: 'Audi', position: 'front', link_function: 'ride_height_sensor', component: 'link_rod', specs: { length_mm: 155 }, source_kind: 'retailer', source_url: 'https://parts.example/z', quote: q };
   const fx = scripted((r) => (String(r.body.messages[0].content).includes('aftermarket adjustable') ? ok({ text: findingsText([]) }) : ok({ results: [{ url: 'https://parts.example/z', title: 'Z' }], citations: [{ url: 'https://parts.example/z', cited_text: q }], text: findingsText([f]) })));
   const started = await db.rpc('pi_start_research_for', { owner_id: STAFF, title: 'runner', research_type: 'vehicle', category_slug: 'air-suspension-lowering-links', depth: 'quick', input: { make: 'Audi', model: 'A4 runner' } });
   assert.equal(started.error, null);

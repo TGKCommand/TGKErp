@@ -10,7 +10,7 @@ beforeEach(async () => { await sql(`update pi_jobs set status = 'cancelled', can
 
 const URL1 = 'https://parts.example/4h0616571a';
 const QUOTE = 'Audi 4H0 616 571 A height sensor link, length 155 mm, ball socket end';
-const finding = (o: Record<string, unknown> = {}) => ({ part_number: '4H0 616 571 A', part_kind: 'oem', manufacturer: 'Audi', position: 'front', link_function: 'ride_height_sensor',
+const finding = (o: Record<string, unknown> = {}) => ({ part_number: '4H0 616 571 A', part_kind: 'oem', manufacturer: 'Audi', position: 'front', link_function: 'ride_height_sensor', component: 'link_rod',
   specs: { length_mm: 155, end_fitting: 'ball socket' }, source_kind: 'retailer', source_url: URL1, quote: QUOTE, ...o });
 // a result page whose cited text contains each finding's quote (so the quotes count as verified)
 const good = (findings: any[], extra: Record<string, unknown> = {}) => ok({ results: [{ url: URL1, title: 'Parts shop' }], citations: findings.map((f) => ({ url: f.source_url ?? URL1, cited_text: f.quote })), text: findingsText(findings), ...extra });
@@ -290,4 +290,93 @@ test('cross-reference against our own OEM part: strong evidence on one side lets
   const out = kind(await steps(j.job_id), 'crossref').output;
   assert.equal(out.direct_interchange, 1, JSON.stringify(out));
   assert.equal(await sql(`select c.relation || ':' || c.status from pi_crossrefs c join pi_part_numbers a on a.id in (c.left_part_id, c.right_part_id) where a.number_norm = '4H0616571M'`), 'direct_interchange:unverified', 'the engine proposes; an administrator verifies');
+});
+
+// ------------------------------------------------------------------------------------------------ Phase 6 fixes, end to end on real Postgres with a scripted Anthropic
+const P6 = {
+  link: 'https://parts.example/4h0616571a',
+  xenonUrl: 'https://shop.example/xenon-autoleveling-kits/4h0941309c',
+  titleUrl: 'https://shop.example/p/4h0941286g',
+  pageTitleUrl: 'https://shop.example/p/8k0941273',
+  sensorOnly: 'https://used.example/4m0907503',
+  assembly: 'https://aerosus.example/4h0941310c',
+  unknown: 'https://shop.example/8w0941285a',
+};
+test('Phase 6: OEM findings - headlight pages rejected by URL, result title and page title; sensor-only rejected; sensor-with-link kept apart; unknown stays unverified', async () => {
+  const q = { link: QUOTE, xenon: '4H0941309C Audi A8 Suspension Height Sensor - Rear Left', title: 'Audi 4H0941286G suspension height sensor link rod', page: 'Audi 8K0941273 height sensor link rod rear',
+              sensor: 'Rear air suspension level height sensor 4M0907503 taken from Audi A4', assembly: 'Package includes: Level sensor with linkages 4H0941310C Audi A8 rear right', unknown: 'Ride height part 8W0941285A Audi A4 rear, length 99 mm' };
+  const findings = [
+    finding(),
+    finding({ part_number: '4H0941309C', component: 'sensor_with_link', source_url: P6.xenonUrl, quote: q.xenon, specs: {} }),
+    finding({ part_number: '4H0941286G', component: 'link_rod', source_url: P6.titleUrl, quote: q.title, specs: {} }),
+    finding({ part_number: '8K0941273', component: 'link_rod', source_url: P6.pageTitleUrl, quote: q.page, specs: {} }),
+    finding({ part_number: '4M0907503', component: 'sensor_only', source_url: P6.sensorOnly, quote: q.sensor, specs: {} }),
+    finding({ part_number: '4H0941310C', component: 'link_rod', source_url: P6.assembly, quote: q.assembly, specs: {}, position: 'rear right' }),   // model says link; the text says sensor assembly
+    finding({ part_number: '8W0941285A', component: undefined, source_url: P6.unknown, quote: q.unknown, specs: { length_mm: 99 }, position: 'rear' }),      // no component given
+  ];
+  const results = [{ url: URL1, title: 'Parts shop' }, { url: P6.xenonUrl, title: 'Level sensor 4H0941309C' }, { url: P6.titleUrl, title: 'Headlight Level Sensor 4H0941286G' }, { url: P6.pageTitleUrl, title: 'Sensor 8K0941273' },
+                   { url: P6.sensorOnly, title: 'Used part' }, { url: P6.assembly, title: 'Audi A8 level sensor' }, { url: P6.unknown, title: 'Audi A4 ride height' }];
+  const citations = findings.map((f) => ({ url: f.source_url, cited_text: f.quote, title: f.source_url === P6.pageTitleUrl ? 'Leuchtweitenregulierung Sensor hinten' : '' }));
+  const { fetchFn } = scripted((r) => (isCompetitor(r) ? ok({ text: findingsText([]) }) : ok({ results, citations, text: findingsText(findings) })));
+  const j = await start({ make: 'Audi', model: 'A4 phase6 oem' });
+  await drain(cfg(fetchFn));
+  const out = kind(await steps(j.job_id), 'oem_search').output;
+  assert.equal(out.accepted, 3, JSON.stringify(out));                     // link rod, sensor-with-link (reclassified), unknown
+  const rej = out.rejected.join(' | ');
+  assert.match(rej, /headlight \/ lighting leveling page \(URL\)/); assert.match(rej, /\(search result title\)/); assert.match(rej, /\(page title\)/);
+  assert.match(rej, /sensor only - not a lowering-link application/);
+  assert.equal(out.sensor_with_link, 1); assert.equal(out.unknown_component, 1);
+  const comps = await sql(`select string_agg(pn.number_norm || ':' || coalesce(vp.component, 'null') || ':' || vp.position, ',' order by pn.number_norm) from pi_vehicle_parts vp join pi_part_numbers pn on pn.id = vp.part_number_id join pi_vehicles v on v.id = vp.vehicle_id where v.model = 'A4 phase6 oem'`);
+  assert.equal(comps, '4H0616571A:link_rod:front,4H0941310C:sensor_with_link:rear_right,8W0941285A:unknown:rear', 'sensor assembly kept separate from links; unknown recorded as unknown');
+  assert.equal(await count(`select count(*) from pi_part_numbers where number_norm in ('4H0941309C','4H0941286G','8K0941273','4M0907503')`), 0, 'rejected parts leave no rows');
+  assert.ok(Number(await sql(`select e.confidence from pi_evidence e where e.claim like '8W0941285A%'`)) <= 30, 'unknown component evidence is capped at 30');
+  assert.equal(await count(`select count(*) from pi_component_specs cs join pi_part_numbers p on p.id = cs.part_number_id where p.number_norm = '8W0941285A'`), 0, 'no dimensions are stored for a part of unknown kind');
+  assert.equal(await count(`select count(*) from pi_vehicle_parts vp join pi_evidence e on e.id = vp.evidence_id join pi_vehicles v on v.id = vp.vehicle_id where v.model = 'A4 phase6 oem'`), 3, 'each vehicle part points at the evidence behind it');
+  assert.equal(out.outcome, 'unverified', 'an unknown classification keeps the step unverified');
+  const xr = kind(await steps(j.job_id), 'crossref');
+  assert.ok(xr, 'cross-reference step ran');
+});
+
+test('Phase 6: competitors - TGK Motorsport and Nemesis Autosport excluded; sensors and unclassified items are not lowering links; the opportunity step refuses to score thin data', async () => {
+  const cf = (o: Record<string, unknown>) => ({ name: 'x', manufacturer: 'Acme', part_number: null, price: null, currency: 'USD', fits_vehicle: true, component: 'link_rod', link_function: 'ride_height_sensor', ...o });
+  const rivals = [
+    cf({ name: 'Racingline Lowering Links VWR436000', manufacturer: 'Racingline', part_number: 'VWR436000', price: 199, source_url: 'https://racing.example/links', quote: 'VWR436000 Air Suspension Lowering Links, adjustable rods, $199.00' }),
+    cf({ name: 'TGK Motorsport Lowering Links - Audi D4', manufacturer: 'TGK Motorsport', price: 249, source_url: 'https://www.nemesisautosport.com/products/tgk-motorsport-d4-lowering-links', quote: 'TGK Motorsport lowering links, direct replacement links $249.00' }),
+    cf({ name: 'Nemesis Link Kit', price: 150, source_url: 'https://nemesisautosport.com/products/other-link', quote: 'Nemesis lowering link kit for Audi, price $150.00' }),
+    cf({ name: 'Level sensor with linkages', price: 99, source_url: 'https://sensors.example/s1', quote: 'Level sensor with linkages 4H0941310C price $99.00' }),
+    cf({ name: 'Mystery ride height part', component: undefined, price: 80, source_url: 'https://sensors.example/s2', quote: 'Mystery ride height part 123, price $80.00' }),
+  ];
+  const rres = rivals.map((r) => ({ url: r.source_url as string, title: 'Rival' }));
+  const rcit = rivals.map((r) => ({ url: r.source_url as string, cited_text: r.quote as string }));
+  const { fetchFn } = scripted((r) => (isCompetitor(r) ? ok({ results: rres, citations: rcit, text: findingsText(rivals) }) : good([finding()])));
+  const j = await start({ make: 'Audi', model: 'A4 phase6 comp', suspension_system: 'air' });
+  await drain(cfg(fetchFn));
+  const ss = await steps(j.job_id); const cs = kind(ss, 'competitor_search').output; const op = kind(ss, 'opportunity');
+  assert.equal(cs.competitors, 1, JSON.stringify(cs)); assert.equal(cs.excluded_tgk, 2);
+  const rej = cs.rejected.join(' | ');
+  assert.match(rej, /TGK-owned product or storefront/); assert.match(rej, /not a genuine lowering link \(sensor_with_link/); assert.match(rej, /not a genuine lowering link \(unknown/);
+  assert.equal(await sql(`select string_agg(cp.name || ':' || cp.price, ',') from pi_competitor_products cp join pi_competitor_applications ca on ca.competitor_product_id = cp.id join pi_vehicles v on v.id = ca.vehicle_id where v.model = 'A4 phase6 comp'`), 'Racingline Lowering Links VWR436000:199.00', 'only the genuine competitor was stored, with its verified price');
+  assert.equal(await count(`select count(*) from pi_competitor_products where name ilike '%tgk%' or url ilike '%nemesis%'`), 0, 'no TGK / Nemesis row exists');
+  // the gate: one verified price, no reference price / complexity / population -> no opportunity, no score, and the reasons are listed
+  assert.equal(op.status, 'completed'); assert.equal(op.outcome, 'unverified');
+  assert.equal(op.output.stored_opportunities, 0); assert.equal(op.output.scores_generated, 0);
+  assert.equal(await count(`select count(*) from pi_opportunities where project_id = '${j.project_id}'`), 0, 'no opportunity row was written');
+  assert.ok(op.output.blocked.length >= 1); const m = JSON.stringify(op.output.blocked);
+  assert.match(m, /1 of 3 required/); assert.match(m, /reference price/); assert.match(m, /population/);
+  assert.ok(!/"score"/.test(JSON.stringify(op.output)), 'the step output carries no score');
+});
+
+test('Phase 6: trusted sources - audi.com / volkswagen.com / parts.audiusa.com / ecstuning.com / fcpeuro.com; a retailer is never manufacturer evidence', async () => {
+  assert.equal(await sql(`select string_agg(domain || '=' || source_type, ',' order by domain) from pi_trusted_domains where domain in ('audi.com','parts.audiusa.com','volkswagen.com','ecstuning.com','fcpeuro.com')`),
+    'audi.com=manufacturer,ecstuning.com=retailer,fcpeuro.com=retailer,parts.audiusa.com=oem_catalog,volkswagen.com=manufacturer');
+  const U = { audi: 'https://www.audi.com/en/parts/4h0941310c', cat: 'https://parts.audiusa.com/p/4h0941285g', ecs: 'https://www.ecstuning.com/b-ecs-parts/air-suspension-lowering/', fcp: 'https://www.fcpeuro.com/products/lowering-link-audi-a8', other: 'https://blog.example/lowering-link-4h0941286g' };
+  const mk = (pn: string, url: string, kindClaim: string) => finding({ part_number: pn, source_url: url, source_kind: kindClaim, specs: {}, quote: `Audi ${pn} adjustable lowering link rod rear`, position: 'rear' });
+  const findings = [mk('4H0941310C', U.audi, 'retailer'), mk('4H0941285G', U.cat, 'retailer'), mk('4H0941285H', U.ecs, 'manufacturer'), mk('4H0941286G', U.fcp, 'manufacturer'), mk('4H0941286H', U.other, 'manufacturer')];
+  const { fetchFn } = scripted((r) => (isCompetitor(r) ? ok({ text: findingsText([]) }) : ok({ results: findings.map((f) => ({ url: f.source_url, title: 'Audi lowering link' })), citations: findings.map((f) => ({ url: f.source_url, cited_text: f.quote })), text: findingsText(findings) })));
+  const j = await start({ make: 'Audi', model: 'A8 phase6 trust' });
+  await drain(cfg(fetchFn));
+  assert.equal(kind(await steps(j.job_id), 'oem_search').output.accepted, 5);
+  const t = await sql(`select string_agg(split_part(split_part(e.claim, ':', 1), ' ', 1) || '=' || e.evidence_type || ':' || e.confidence, ',' order by e.claim) from pi_evidence e where e.project_id = '${j.project_id}'`);
+  assert.equal(t, '4H0941285G=oem_doc:85,4H0941285H=retailer:70,4H0941286G=retailer:70,4H0941286H=ai_summary:55,4H0941310C=manufacturer:85',
+    'manufacturer / OEM-catalog domains give manufacturer / OEM evidence; ECS and FCP Euro stay retailer even when the model says manufacturer; an unlisted blog claiming manufacturer can only be an AI summary (never manufacturer or OEM evidence)');
 });

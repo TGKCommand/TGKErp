@@ -1,11 +1,14 @@
 // Product opportunity engine (pure). Missing inputs stay missing: a component with no data is left out and the remaining
 // weights are renormalised, and the result reports how much of the scoring rested on real data.
+import { isTgkOwned } from './exclusions.ts';
+import { domainOf } from './anthropic.ts';
+
 export interface OppInputs {
   vehicles: { id: string; make: string; model: string; chassis_code: string | null }[];
   our_parts: { part_number_id: string }[];
-  vehicle_parts: { vehicle_id: string; part_number_id: string; status: string }[];
+  vehicle_parts: { vehicle_id: string; part_number_id: string; status: string; component?: string | null; evidence_confidence?: number | null }[];
   crossrefs: { id: string; left: string; right: string; relation: string; status: string; confidence: number; strong: boolean }[];
-  competitors: { vehicle_id: string; competitor_id: string; price: number | null }[];
+  competitors: { vehicle_id: string; competitor_id: string; price: number | null; name?: string | null; url?: string | null; manufacturer?: string | null; price_verified?: boolean }[];
   coverage: { vehicle_id: string; topic: string; outcome: string }[];
 }
 export interface UserInputs { referencePrice?: number | null; complexity?: number | null; population?: Record<string, number> | null }
@@ -80,8 +83,9 @@ export function score(inp: OppInputs, user: UserInputs = {}): OppResult {
       comp.competition_gap = Math.max(0, 100 - 30 * n); reasons.push(`${n} competitor product(s) found for these vehicles`);
     } else { comp.competition_gap = null; if (searched.length) reasons.push('competitor research incomplete for some vehicles'); }
     comp.reuse_potential = potential ? 80 : 20;
-    const confs = inp.crossrefs.filter((c) => parts.has(c.left) || parts.has(c.right)).map((c) => c.confidence);
-    comp.evidence_confidence = confs.length ? Math.round(confs.reduce((a, b) => a + b, 0) / confs.length) : null;
+    // evidence behind the group = the WEAKEST evidence under any of its vehicle parts; one unsupported part leaves it unknown
+    const partEvidence = inp.vehicle_parts.filter((vp) => vids.includes(vp.vehicle_id) && parts.has(vp.part_number_id)).map((vp) => vp.evidence_confidence);
+    comp.evidence_confidence = partEvidence.length && partEvidence.every((x) => typeof x === 'number') ? Math.min(...(partEvidence as number[])) : null;
     const prices = inp.competitors.filter((c) => vids.includes(c.vehicle_id) && c.price != null).map((c) => c.price as number).sort((a, b) => a - b);
     if (user.referencePrice && prices.length) { const med = prices[Math.floor(prices.length / 2)]; comp.price_headroom = Math.max(0, Math.min(100, Math.round(((med - user.referencePrice) / med) * 100))); }
     else comp.price_headroom = null;
@@ -110,4 +114,49 @@ export function score(inp: OppInputs, user: UserInputs = {}): OppResult {
   groups.sort((a, b) => (b.score ?? -1) - (a.score ?? -1));
   return { groups, vehiclesWithParts: vehicles.length, alreadyCovered: vehicles.filter((v) => states.get(v.id) === 'confirmed').length,
            potentiallyCovered: potentiallyCovered.length, uncovered: uncovered.length, newDesignsConfirmed, newDesignsIfPotentialConfirmed, missing };
+}
+
+
+// ------------------------------------------------------------------------------------------------ gate
+export const MIN_EVIDENCE_CONFIDENCE = 55;
+export const MIN_VERIFIED_PRICES = 3;
+const USABLE_COMPONENTS = new Set(['link_rod', 'sensor_with_link']);   // unknown / unclassified / sensor_only never feed an opportunity
+
+/** Inputs as the opportunity engine may see them: only classified parts, only genuine non-TGK competitors, and a price only when it was verified. */
+export function prepareInputs(inp: OppInputs): OppInputs {
+  return { ...inp,
+    vehicle_parts: inp.vehicle_parts.filter((vp) => USABLE_COMPONENTS.has(String(vp.component))),
+    competitors: inp.competitors.filter((c) => !isTgkOwned({ name: c.name, manufacturer: c.manufacturer, url: c.url })).map((c) => (c.price_verified === true ? c : { ...c, price: null })) };
+}
+
+export interface GateResult {
+  eligible: Group[]; blocked: { vehicle_ids: string[]; missing: string[] }[]; groupCount: number; missing: string[];
+  requirements: { min_evidence_confidence: number; min_verified_competitor_prices: number; competitor_domains_must_differ: true; all_components_required: true };
+  vehiclesWithParts: number; alreadyCovered: number;
+}
+/** Score only groups for which EVERY required input exists. No partial coverage, no guessed values: a group that is missing anything is reported with
+ *  the list of missing inputs and receives no score. Requirements:
+ *   - evidence confidence of the group's parts >= 55
+ *   - >= 3 competitor prices, each verified from the page text, from >= 3 different sites, excluding TGK-owned products and storefronts
+ *   - competitor research completed for the vehicles, and the user-supplied inputs (reference price, complexity, population) present */
+export function evaluate(inp: OppInputs, user: UserInputs = {}): GateResult {
+  const prepared = prepareInputs(inp);
+  const r = score(prepared, user);
+  const eligible: Group[] = []; const blocked: GateResult['blocked'] = [];
+  for (const g of r.groups) {
+    const missing: string[] = [];
+    const ec = g.components.evidence_confidence;
+    if (ec == null) missing.push('evidence confidence: some parts have no recorded evidence');
+    else if (ec < MIN_EVIDENCE_CONFIDENCE) missing.push(`evidence confidence ${ec} is below the required ${MIN_EVIDENCE_CONFIDENCE}`);
+    const vset = new Set(g.vehicle_ids);
+    const sites = new Set(prepared.competitors.filter((c) => vset.has(c.vehicle_id) && c.price != null && c.price_verified === true && c.url).map((c) => domainOf(c.url as string)).filter(Boolean));
+    if (sites.size < MIN_VERIFIED_PRICES) missing.push(`verified competitor prices from independent sites: ${sites.size} of ${MIN_VERIFIED_PRICES} required`);
+    const labels: Record<string, string> = { competition_gap: 'competitor research not completed for these vehicles', price_headroom: 'reference price (supplied by the user)', complexity: 'design complexity (supplied by the user)',
+      population: 'vehicle population / sales data (supplied by the user; never estimated)', applications: 'applications', reuse_potential: 'reuse potential' };
+    for (const k of ['competition_gap', 'price_headroom', 'complexity', 'population', 'applications', 'reuse_potential']) if (g.components[k] == null) missing.push(labels[k]);
+    if (missing.length === 0) eligible.push(g); else blocked.push({ vehicle_ids: g.vehicle_ids, missing });
+  }
+  return { eligible, blocked, groupCount: r.groups.length, missing: r.missing,
+           requirements: { min_evidence_confidence: MIN_EVIDENCE_CONFIDENCE, min_verified_competitor_prices: MIN_VERIFIED_PRICES, competitor_domains_must_differ: true, all_components_required: true },
+           vehiclesWithParts: r.vehiclesWithParts, alreadyCovered: r.alreadyCovered };
 }

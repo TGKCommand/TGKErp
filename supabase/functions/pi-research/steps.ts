@@ -2,15 +2,16 @@
 // crash between "wrote data" and "reported completion" never leaves duplicates.
 import type { ClaimedStep, Db, EngineConfig, Outcome, StepResult } from './types.ts';
 import { StepError, StepDefer } from './types.ts';
-import { alnum, checkFindings, isHeadlightText, classify, confidenceFor, evidenceTypeFor, httpToStepError, numberInQuote, parseFindings, runWebSearch, URL_ONLY_CAP } from './anthropic.ts';
+import { alnum, checkFindings, classifyComponent, headlightFields, UNKNOWN_COMPONENT_CAP, classify, confidenceFor, evidenceTypeFor, httpToStepError, numberInQuote, parseFindings, runWebSearch, URL_ONLY_CAP } from './anthropic.ts';
 import type { SearchState } from './anthropic.ts';
 import { categoryFor, SYSTEM_PROMPT } from './categories.ts';
 import type { VehicleQuery } from './categories.ts';
 import { candidatePairs, compareParts } from './crossref.ts';
 import type { PartView } from './crossref.ts';
 import { priceFromQuote, similarity } from './competitor.ts';
-import { score } from './opportunity.ts';
+import { evaluate } from './opportunity.ts';
 import type { OppInputs } from './opportunity.ts';
+import { isTgkOwned } from './exclusions.ts';
 
 export interface Ctx { db: Db; cfg: EngineConfig; signal?: AbortSignal; categorySlug: () => Promise<string | null> }  // categorySlug comes from the claimed project
 
@@ -91,43 +92,54 @@ async function ingestPartFindings(ctx: Ctx, c: ClaimedStep, st: SearchState, o: 
   if (parsed === null && st.results.length > 0) throw new StepError('the model did not return findings in the required json format', { retryable: true });
   const { accepted, rejected } = checkFindings(parsed ?? [], st);
   const log = (reason: string, f: any) => rejected.push({ finding: f, reason });
-  let conflicts = 0, unverified = 0, ingested = 0, droppedSpecs = 0; const partIds: string[] = [];
+  let conflicts = 0, unverified = 0, ingested = 0, droppedSpecs = 0, sensorWithLink = 0, unknownComponent = 0; const partIds: string[] = [];
   for (const a of accepted) {
     const f = a.finding;
     if (cfg.functionField && !cfg.functionField.allowed.includes(String(f[cfg.functionField.field]))) { log(`wrong function "${f[cfg.functionField.field]}" - only ${cfg.functionField.allowed.join('/')} accepted`, f); continue; }
     const title = st.results.find((r) => r.url === a.sourceUrl)?.title ?? '';
-    if (cfg.functionField && isHeadlightText(a.quote, a.sourceUrl, title)) { log('source describes headlight/headlamp leveling, not a ride-height link', f); continue; }
+    const lamp = cfg.functionField ? headlightFields(st, a.sourceUrl, a.quote) : [];
+    if (lamp.length) { log(`headlight / lighting leveling page (${lamp.join(', ')}), not a ride-height link`, f); continue; }
+    // component class: required for the lowering-link category. sensor_only is rejected; unknown stays unverified.
+    let component: string | null = null;
+    if (cfg.functionField) {
+      const cc = classifyComponent(f.component, a.quote, title, a.sourceUrl, ...st.citations.filter((x) => x.url === a.sourceUrl).map((x) => x.title));
+      if (cc.component === 'sensor_only') { log(`sensor only - not a lowering-link application (${cc.note})`, f); continue; }
+      component = cc.component;
+      if (component === 'sensor_with_link') sensorWithLink++;
+      if (component === 'unknown') unknownComponent++;
+    }
     const number = String(f.part_number ?? '').trim();
     if (alnum(number).length < 5 || !alnum(a.quote).includes(alnum(number))) { log('part number is missing or not present in the quote', f); continue; }
     if (!['oem', 'aftermarket'].includes(f.part_kind)) { log('part_kind must be oem or aftermarket', f); continue; }
     const trusted: string | null = await call(ctx.db, 'pi_trusted_domain', { domain: a.domain });
     const etype = evidenceTypeFor(a.mode, trusted, f.source_kind);
-    const conf = confidenceFor(a.mode, etype, f.confidence);
+    const isUnknown = component === 'unknown';
+    const conf = Math.min(confidenceFor(a.mode, etype, f.confidence), isUnknown ? UNKNOWN_COMPONENT_CAP : 100);
     const src = await call(ctx.db, 'pi_ingest_source', { url: a.sourceUrl, title: st.results.find((r) => r.url === a.sourceUrl)?.title, source_type: sourceType(etype, f.source_kind) });
     const specs: { key: string; num: number | null; text: string | null; unit: string | null }[] = [];
     for (const k of cfg.specKeys) {
       const val = f.specs?.[k.key]; if (val == null || val === '') continue;
-      if (a.mode !== 'quote_verified') { droppedSpecs++; continue; }              // unverified source text can never supply a dimension
+      if (a.mode !== 'quote_verified' || isUnknown) { droppedSpecs++; continue; }   // unverified source text, or a part of unknown kind, can never supply a dimension
       if (k.numeric) { const n = Number(val); if (Number.isFinite(n) && numberInQuote(n, a.quote)) specs.push({ key: k.key, num: n, text: null, unit: k.unit }); else droppedSpecs++; }
       else if (alnum(String(val)).length >= 2 && alnum(a.quote).includes(alnum(String(val)))) specs.push({ key: k.key, num: null, text: String(val), unit: null }); else droppedSpecs++;
     }
     const claim = `${number}${f.position ? ' (' + String(f.position) + ')' : ''}: ` + (specs.length ? specs.map((s) => `${s.key}=${s.num ?? s.text}`).join(', ') : 'listed in source');
-    const ev = await call(ctx.db, 'pi_ingest_evidence', { source_id: src.id, project_id: c.project.id, evidence_type: etype, claim, quote: a.quote, confidence: conf, extracted: { specs, position: f.position ?? null, mode: a.mode } });
+    const ev = await call(ctx.db, 'pi_ingest_evidence', { source_id: src.id, project_id: c.project.id, evidence_type: etype, claim, quote: a.quote, confidence: conf, extracted: { specs, position: f.position ?? null, mode: a.mode, component } });
     const supersede = a.mode === 'quote_verified' && f.superseded_by && alnum(a.quote).includes(alnum(String(f.superseded_by)));
     const part = await call(ctx.db, 'pi_ingest_part', { number, kind: f.part_kind, manufacturer: f.manufacturer ?? null, manufacturer_kind: f.part_kind, project_id: c.project.id,
                                                        ...(supersede ? { superseded_by_number: f.superseded_by, supersession_evidence_id: ev.id } : {}) });
     if (part.supersession_conflict) conflicts++;
-    partIds.push(part.id);
-    if (o.vehicleId) await call(ctx.db, 'pi_ingest_vehicle_part', { vehicle_id: o.vehicleId, part_number_id: part.id, position: normPosition(f.position) });
+    if (!isUnknown) partIds.push(part.id);                         // unknown parts are not cross-referenced
+    if (o.vehicleId) await call(ctx.db, 'pi_ingest_vehicle_part', { vehicle_id: o.vehicleId, part_number_id: part.id, position: normPosition(f.position), evidence_id: ev.id, component });
     for (const s of specs) {
       const r = await call(ctx.db, 'pi_ingest_spec', { part_number_id: part.id, spec_key: s.key, value_num: s.num, value_text: s.text, unit: s.unit, evidence_id: ev.id, project_id: c.project.id });
       if (r.conflict) conflicts++;
     }
-    if (a.mode === 'url_only') unverified++;
+    if (a.mode === 'url_only' || isUnknown) unverified++;
     ingested++;
   }
   const outcome = classify({ searches: st.searches, resultCount: st.results.length, errors: st.errors, accepted: ingested, rejected: rejected.length, conflicts, unverified });
-  const summary = { outcome, searches: st.searches, results: st.results.length, search_errors: st.errors, accepted: ingested, rejected: rejected.map((r) => r.reason), dropped_specs: droppedSpecs, conflicts, unverified, url_only_confidence_cap: URL_ONLY_CAP };
+  const summary = { outcome, searches: st.searches, results: st.results.length, search_errors: st.errors, accepted: ingested, rejected: rejected.map((r) => r.reason), dropped_specs: droppedSpecs, conflicts, unverified, sensor_with_link: sensorWithLink, unknown_component: unknownComponent, url_only_confidence_cap: URL_ONLY_CAP };
   return { outcome, summary, partIds: [...new Set(partIds)].slice(0, 40) };
 }
 const sourceType = (etype: string, kind: unknown) => etype === 'manufacturer' ? 'manufacturer' : etype === 'oem_doc' ? 'oem_doc' : ['retailer', 'forum', 'spec_database'].includes(String(kind)) ? String(kind) : 'other';
@@ -139,11 +151,17 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   const parsed = parseFindings(st.text);
   const noStructure = parsed === null && st.results.length > 0;          // searched, but no usable json: never read as "no competitors"
   const { accepted, rejected } = checkFindings(parsed ?? [], st);
-  const ids: { id: string; dims: Record<string, any> }[] = []; let unverified = 0, droppedPrices = 0, ingested = 0, priceChanges = 0;
+  const ids: { id: string; dims: Record<string, any> }[] = []; let unverified = 0, droppedPrices = 0, ingested = 0, priceChanges = 0, excludedTgk = 0;
   for (const a of accepted) {
     const f = a.finding; const verified = a.mode === 'quote_verified';
     if (cfg.functionField && f.link_function && f.link_function !== 'ride_height_sensor') { rejected.push({ finding: f, reason: 'not a ride-height sensor link' }); continue; }
-    if (isHeadlightText(a.quote, a.sourceUrl)) { rejected.push({ finding: f, reason: 'headlight/headlamp leveling product, not a ride-height link' }); continue; }
+    if (isTgkOwned({ name: f.name, manufacturer: f.manufacturer, part_number: f.part_number, url: f.source_url, sourceUrl: a.sourceUrl })) { rejected.push({ finding: f, reason: 'TGK-owned product or storefront - not a competitor' }); excludedTgk++; continue; }
+    if (cfg.functionField) {
+      const lamp = headlightFields(st, a.sourceUrl, a.quote);
+      if (lamp.length) { rejected.push({ finding: f, reason: `headlight / lighting leveling product (${lamp.join(', ')}), not a ride-height link` }); continue; }
+      const cc = classifyComponent(f.component, a.quote, String(f.name ?? ''), a.sourceUrl, st.results.find((r) => r.url === a.sourceUrl)?.title);
+      if (cc.component !== 'link_rod') { rejected.push({ finding: f, reason: `not a genuine lowering link (${cc.component}: ${cc.note}) - not counted as a competitor` }); continue; }
+    }
     if (!f.name) { rejected.push({ finding: f, reason: 'no product name' }); continue; }
     const trusted: string | null = await call(ctx.db, 'pi_trusted_domain', { domain: a.domain });
     const etype = evidenceTypeFor(a.mode, trusted, 'retailer');
@@ -168,7 +186,7 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   await call(ctx.db, 'pi_record_coverage', { vehicle_id: inp.vehicle_id, topic: 'competitors', outcome, project_id: c.project.id });
   if (outcome === 'search_failed') fail('search_failed', 'competitor search failed: ' + st.errors.join(','));
   if (outcome === 'source_unavailable') fail('source_unavailable', 'search service unavailable', 120);
-  return { outcome, output: { outcome, competitors: ingested, price_changes: priceChanges, dropped_prices: droppedPrices, rejected: rejected.map((r) => r.reason), search_errors: st.errors } };
+  return { outcome, output: { outcome, competitors: ingested, excluded_tgk: excludedTgk, price_changes: priceChanges, dropped_prices: droppedPrices, rejected: rejected.map((r) => r.reason), search_errors: st.errors } };
 }
 
 // ------------------------------------------------------------------------------------------------ cross-reference
@@ -196,18 +214,22 @@ async function opportunity(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   const cfgSlug = await ctx.categorySlug();
   const inputs: OppInputs = await call(ctx.db, 'pi_opportunity_inputs', { suspension_system: c.project.input?.suspension_system ?? null });
   const user = c.project.input?.user ?? {};
-  const r = score(inputs, { referencePrice: user.reference_price ?? null, complexity: user.complexity ?? null, population: user.population ?? null });
+  const ev = evaluate(inputs, { referencePrice: user.reference_price ?? null, complexity: user.complexity ?? null, population: user.population ?? null });
   const vname = new Map(inputs.vehicles.map((v) => [v.id, `${v.make} ${v.model}${v.chassis_code ? ' ' + v.chassis_code : ''}`]));
-  const complete = r.groups.filter((g) => g.coverage >= 0.5);          // groups resting on too little real data are reported in the output, never stored as opportunities
-  for (const g of complete.slice(0, 20)) {
+  const label = (ids: string[]) => ids.slice(0, 3).map((v) => vname.get(v)).join(', ') + (ids.length > 3 ? ' +' + (ids.length - 3) : '');
+  // Only groups with EVERY required input are scored and stored. Everything else is reported as missing inputs - never as a score.
+  for (const g of ev.eligible.slice(0, 20)) {
     await call(ctx.db, 'pi_ingest_opportunity', {
-      category_slug: cfgSlug ?? 'air-suspension-lowering-links', project_id: c.project.id, title: `Design group: ${g.vehicle_ids.slice(0, 3).map((v) => vname.get(v)).join(', ')}${g.vehicle_ids.length > 3 ? ' +' + (g.vehicle_ids.length - 3) : ''}`,
+      category_slug: cfgSlug ?? 'air-suspension-lowering-links', project_id: c.project.id, title: `Design group: ${label(g.vehicle_ids)}`,
       recommendation: g.recommendation, score: g.score, confidence: g.confidence, vehicle_ids: g.vehicle_ids,
-      score_breakdown: Object.fromEntries(Object.entries(g.components).map(([k, val]) => [k, val == null ? { value: null, basis: 'missing' } : { value: val, basis: 'sourced_or_user_supplied' }])),
+      score_breakdown: Object.fromEntries(Object.entries(g.components).map(([k, val]) => [k, { value: val, basis: 'sourced_or_user_supplied' }])),
       summary: g.reasons.join('; ') });
   }
-  const { groups: _g, ...summary } = r;
-  return { outcome: r.missing.length ? 'unverified' : 'completed', output: { ...summary, groups: r.groups.length, stored_opportunities: Math.min(20, complete.length), withheld_incomplete: r.groups.length - complete.length } };
+  const stored = Math.min(20, ev.eligible.length);
+  return { outcome: stored === ev.groupCount && stored > 0 ? 'completed' : 'unverified',
+           output: { requirements: ev.requirements, groups: ev.groupCount, stored_opportunities: stored, withheld_groups: ev.blocked.length, scores_generated: stored,
+                     blocked: ev.blocked.slice(0, 20).map((b) => ({ vehicles: label(b.vehicle_ids), missing_inputs: b.missing })), global_missing: ev.missing,
+                     vehiclesWithParts: ev.vehiclesWithParts, alreadyCovered: ev.alreadyCovered } };
 }
 
 async function report(_ctx: Ctx, c: ClaimedStep): Promise<StepResult> { return { outcome: 'completed', output: { project: c.project.id, finished: true } }; }

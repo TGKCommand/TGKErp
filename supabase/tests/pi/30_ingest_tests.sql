@@ -103,6 +103,35 @@ do $$ declare s1 jsonb; s2 jsonb; s1b jsonb; e1 jsonb; e1b jsonb; e2 jsonb; p1 j
   x := pi_ingest_opportunity(jsonb_build_object('category_slug', 'air-suspension-lowering-links', 'title', 'opp', 'recommendation', 'research_more', 'score', 12, 'confidence', 20, 'project_id', proj));
   perform t.eq((select status::text from pi_opportunities where id = (x->>'id')::uuid), 'unverified', 'engine opportunities are unverified');
   perform t.eq(jsonb_typeof(pi_opportunity_inputs('{}')->'vehicles'), 'array', 'opportunity inputs return arrays');
+  -- Phase 6: trusted sources, component class, evidence behind a vehicle part, gate inputs
+  perform t.eq(pi_trusted_domain('{"domain":"audi.com"}'), 'manufacturer', 'audi.com is a manufacturer domain');
+  perform t.eq(pi_trusted_domain('{"domain":"volkswagen.com"}'), 'manufacturer', 'volkswagen.com is a manufacturer domain');
+  perform t.eq(pi_trusted_domain('{"domain":"parts.audiusa.com"}'), 'oem_catalog', 'parts.audiusa.com is an OEM catalog');
+  perform t.eq(pi_trusted_domain('{"domain":"ecstuning.com"}'), 'retailer', 'ECS Tuning is a retailer, not a manufacturer');
+  perform t.eq(pi_trusted_domain('{"domain":"fcpeuro.com"}'), 'retailer', 'FCP Euro is a retailer, not a manufacturer');
+  perform t.eq((select count(*)::text from pi_trusted_domains where source_type in ('manufacturer','oem_doc','oem_catalog') and domain in ('ecstuning.com','fcpeuro.com')), '0', 'no retailer is ever listed as manufacturer / OEM');
+  declare pc jsonb; vp1 jsonb; vp2 jsonb; srcx jsonb; ev_lo jsonb; ev_hi jsonb; vx jsonb;
+  begin
+    vx := pi_ingest_vehicle(jsonb_build_object('make', 'Audi', 'model', 'Phase6 SQL', 'project_id', proj));
+    pc := pi_ingest_part(jsonb_build_object('number', 'P6-COMP-1', 'kind', 'oem', 'manufacturer', 'Audi', 'manufacturer_kind', 'oem', 'project_id', proj));
+    srcx := pi_ingest_source('{"url":"https://phase6.example/p","source_type":"retailer"}');
+    ev_lo := pi_ingest_evidence(jsonb_build_object('source_id', srcx->>'id', 'project_id', proj, 'evidence_type', 'ai_summary', 'claim', 'p6 low', 'quote', 'P6-COMP-1 listed', 'confidence', 40));
+    ev_hi := pi_ingest_evidence(jsonb_build_object('source_id', srcx->>'id', 'project_id', proj, 'evidence_type', 'retailer', 'claim', 'p6 high', 'quote', 'P6-COMP-1 listed here', 'confidence', 70));
+    vp1 := pi_ingest_vehicle_part(jsonb_build_object('vehicle_id', vx->>'id', 'part_number_id', pc->>'id', 'position', 'rear', 'evidence_id', ev_lo->>'id', 'component', 'sensor_with_link'));
+    perform t.eq((select component from pi_vehicle_parts where id = (vp1->>'id')::uuid), 'sensor_with_link', 'a vehicle part stores its component class');
+    vp2 := pi_ingest_vehicle_part(jsonb_build_object('vehicle_id', vx->>'id', 'part_number_id', pc->>'id', 'position', 'rear', 'evidence_id', ev_hi->>'id', 'component', 'sensor_with_link'));
+    perform t.eq(vp2->>'id', vp1->>'id', 'the same vehicle part is reused');
+    perform t.eq((select evidence_id::text from pi_vehicle_parts where id = (vp1->>'id')::uuid), ev_hi->>'id', 'a later, stronger finding replaces the evidence behind the part');
+    vp2 := pi_ingest_vehicle_part(jsonb_build_object('vehicle_id', vx->>'id', 'part_number_id', pc->>'id', 'position', 'rear', 'evidence_id', ev_lo->>'id', 'component', 'sensor_with_link'));
+    perform t.eq((select evidence_id::text from pi_vehicle_parts where id = (vp1->>'id')::uuid), ev_hi->>'id', 'a weaker finding never replaces stronger evidence');
+    vp2 := pi_ingest_vehicle_part(jsonb_build_object('vehicle_id', vx->>'id', 'part_number_id', pc->>'id', 'position', 'rear', 'component', 'link_rod'));
+    perform t.eq((select component from pi_vehicle_parts where id = (vp1->>'id')::uuid), 'unknown', 'two different classifications of one part fall back to unknown');
+    perform t.fails($q$insert into pi_vehicle_parts (vehicle_id, part_number_id, position, component) select vehicle_id, part_number_id, 'front', 'bogus' from pi_vehicle_parts limit 1$q$, 'component must be one of the four classes', '23514');
+    perform t.eq((select (e->>'component') || ':' || (e->>'evidence_confidence') from jsonb_array_elements(pi_opportunity_inputs('{}')->'vehicle_parts') e where e->>'vehicle_id' = vx->>'id' limit 1), 'unknown:70', 'gate inputs carry component and the evidence confidence');
+    perform t.eq(jsonb_typeof(pi_opportunity_inputs('{}')->'competitors'), 'array', 'gate inputs still return competitors');
+    x := pi_ingest_competitor('{"name":"Gate Rival","manufacturer":"RivalCo","url":"https://rival.com/p/gate","price":120}');
+    perform t.eq((select (e->>'price_verified') || ':' || coalesce(e->>'name', '-') from jsonb_array_elements(pi_opportunity_inputs('{}')->'competitors') e where e->>'competitor_id' = x->>'id' limit 1), null, 'a competitor with no application is not an input row');
+  end;
   -- permissions
   perform t.as_user('00000000-0000-0000-0000-0000000000b1');
   perform t.fails($q$select pi_ingest_part('{"number":"X","kind":"oem"}')$q$, 'staff cannot call ingest functions directly', '42501');

@@ -18,6 +18,8 @@ const vehicleText = (v: VehicleQuery) =>
 
 const JSON_RULES = `Return your final answer as ONE json code block: {"findings":[...]}. Rules: every finding needs "source_url" (a page you actually found with the search tool) and "quote" (exact words copied from that page that contain the number or part number you report). If you cannot find something, return fewer findings or an empty array. NEVER estimate, infer or fill gaps. Do not report a value that is not in the quote.`;
 
+const COMPONENT_RULES = `Classify every finding with "component" - REQUIRED, exactly one of: "link_rod" (only the rod / link / linkage that connects the suspension to the body height sensor, sold as its own part or kit), "sensor_with_link" (a height sensor assembly that includes a coupling rod or linkage - this is NOT a lowering link just because it has a rod), "sensor_only" (the sensor without any link), "unknown" (the page does not make clear which it is). When unsure use "unknown". Headlight / xenon / lighting leveling sensors are never relevant: report them with link_function "headlight_leveling" or leave them out.`;
+
 export const LOWERING_LINKS: CategoryConfig = {
   slug: 'air-suspension-lowering-links',
   label: 'Air suspension lowering links (ride-height sensor links)',
@@ -35,15 +37,15 @@ export const LOWERING_LINKS: CategoryConfig = {
   functionField: { field: 'link_function', allowed: ['ride_height_sensor'], description: 'ride-height sensor link between the axle/control arm and the body height sensor' },
   oemPrompt: (v, numbers) => `Find the OEM ride-height SENSOR links (the rod between the suspension and the body-height sensor of the air suspension) for: ${vehicleText(v)}. ` +
     (numbers.length ? `Also look up these known part numbers: ${numbers.join(', ')}. ` : '') +
-    `Report for each: part_number, manufacturer, part_kind ("oem" or "aftermarket"), position (exactly one of "front","rear","front_left","front_right","rear_left","rear_right","all","unspecified"), link_function (must be "ride_height_sensor"; use "headlight_leveling" for headlight-aim sensor links so they can be excluded), specs {length_mm, thread, end_fitting, rod_diameter_mm, hole_dia_mm, ball_stud_dia_mm, sensor_type} (only those stated in the quote), superseded_by (only if the page says so), source_kind ("retailer"|"forum"|"spec_database"|"other"), source_url, quote. ${JSON_RULES}`,
-  competitorPrompt: (v) => `Find aftermarket adjustable or lowering ride-height sensor links (air suspension) sold by other companies for: ${vehicleText(v)}. Ignore headlight-leveling links. Report: name, manufacturer, part_number, price (number, only if shown), currency, fits_vehicle (true only if the page lists this vehicle), claimed_fitment (page's own words), adjustability, materials, dimensions {length_mm, ...} (only if stated), source_url, quote. ${JSON_RULES}`,
+    `Report for each: part_number, manufacturer, part_kind ("oem" or "aftermarket"), position (exactly one of "front","rear","front_left","front_right","rear_left","rear_right","all","unspecified"), link_function (must be "ride_height_sensor"; use "headlight_leveling" for headlight-aim sensor links so they can be excluded), component, specs {length_mm, thread, end_fitting, rod_diameter_mm, hole_dia_mm, ball_stud_dia_mm, sensor_type} (only those stated in the quote), superseded_by (only if the page says so), source_kind ("retailer"|"forum"|"spec_database"|"other"), source_url, quote. ${COMPONENT_RULES} ${JSON_RULES}`,
+  competitorPrompt: (v) => `Find aftermarket adjustable or lowering ride-height sensor links (air suspension) sold by other companies for: ${vehicleText(v)}. Ignore headlight-leveling links. Only genuine aftermarket lowering links count (component "link_rod"); replacement sensors and sensor assemblies are not competitors. Do NOT report anything from TGK Motorsport, Nemesis Autosport, tgkmotorsport.com or nemesisautosport.com: they are our own products and storefronts. Report: name, manufacturer, part_number, price (number, only if shown), currency, fits_vehicle (true only if the page lists this vehicle), claimed_fitment (page's own words), adjustability, materials, dimensions {length_mm, ...} (only if stated), component, source_url, quote. ${COMPONENT_RULES} ${JSON_RULES}`,
 };
 
 export const GENERIC: CategoryConfig = {
   slug: 'generic', label: 'Generic parts research',
   specKeys: [{ key: 'length_mm', unit: 'mm', numeric: true, tolerance: 0.5 }, { key: 'thread', unit: null, numeric: false }],
   criticalKeys: ['length_mm', 'thread'], requiredKeys: ['length_mm'],
-  oemPrompt: (v, numbers) => `Find OEM and aftermarket part numbers and dimensions for the part type the user names, for: ${vehicleText(v)}. ${numbers.length ? 'Known numbers: ' + numbers.join(', ') + '. ' : ''}Report part_number, manufacturer, part_kind, position, specs (only stated in the quote), source_kind, source_url, quote. ${JSON_RULES}`,
+  oemPrompt: (v, numbers) => `Find OEM and aftermarket part numbers and dimensions for the part type the user names, for: ${vehicleText(v)}. ${numbers.length ? 'Known numbers: ' + numbers.join(', ') + '. ' : ''}Report part_number, manufacturer, part_kind, position, specs (only stated in the quote), source_kind, source_url, quote. ${COMPONENT_RULES} ${JSON_RULES}`,
   competitorPrompt: (v) => `Find competitor products for: ${vehicleText(v)}. Report name, manufacturer, part_number, price (only if shown), currency, fits_vehicle, dimensions, source_url, quote. ${JSON_RULES}`,
 };
 
