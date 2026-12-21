@@ -712,7 +712,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.229';
+const TGK_ERP_VERSION = 'v23.232';
 const TGK_ERP_BUILD_DATE = '2026-11-18';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -1919,11 +1919,13 @@ function salesServerSearch(q){
   },400);
 }
 window.salesServerSearch=salesServerSearch;
+/* [v23.231] An assembly whose Category is "Subassemblies" IS a subassembly, whatever its saved flag says. */
+function _catSub(a){return /^sub[\s-]?assembl/i.test((a&&a.category)||'');}
 function normalizeAssemblies(rows){
   return(rows||[]).map(a=>{
     const patternSaysSub=/^\d{2}-\d{4}/.test(a.pn||'')&&!isHWPack(a.pn);
     const dbVal=a.is_subassembly;
-    const effectiveSub=(dbVal===true||dbVal===false)?dbVal:patternSaysSub;
+    const effectiveSub=_catSub(a)?true:((dbVal===true||dbVal===false)?dbVal:patternSaysSub);
     return{...a,is_subassembly:effectiveSub,_classificationMismatch:patternSaysSub!==effectiveSub};
   });
 }
@@ -2098,7 +2100,7 @@ function setupRealtime(){
       updateBadge();rtRender(['parts','inventory','dashboard','planning','purchases','packqueue','lookup','cyclecounts','pobuilder','vendors','boms','production','kits']);
     })
     .on('postgres_changes',{event:'*',schema:'public',table:'assemblies'},p=>{_rtSeen('assemblies');
-      const norm=a=>{const p=/^\d{2}-\d{4}/.test(a.pn||'')&&!isHWPack(a.pn);const d=a.is_subassembly;return{...a,is_subassembly:(d===true||d===false)?d:p};};
+      const norm=a=>{const p=/^\d{2}-\d{4}/.test(a.pn||'')&&!isHWPack(a.pn);const d=a.is_subassembly;return{...a,is_subassembly:_catSub(a)?true:((d===true||d===false)?d:p)};};
       // [FIX] Same missing guard as the parts handler above - see that comment.
       if(p.eventType==='INSERT'){if(!S.assemblies.some(function(x){return x.id===p.new.id;}))S.assemblies=[...S.assemblies,norm(p.new)].sort((a,b)=>dispPn(a).localeCompare(dispPn(b)));}/* [FIX B] sort by display SKU */
       else if(p.eventType==='UPDATE')S.assemblies=S.assemblies.map(x=>x.id===p.new.id?norm(p.new):x);
@@ -23094,6 +23096,7 @@ window.submitAsm=submitAsm;
 async function _submitAsmImpl(eid){
   const newPn=$('m-pn').value.trim();if(!newPn){toast('SKU required');return;}
   const payload={pn:newPn,description:$('m-desc').value.trim(),category:$('m-cat').value.trim(),msrp:parseFloat($('m-msrp').value)||0,shipping_cost:parseFloat($('m-ship').value)||10,total_on_hand:parseInt($('m-oh').value)||0,status:$('m-status').value,location:($('m-location')?.value||'').trim()||null,avg_sales_wk:parseFloat($('m-avg').value)||0,drawing_url:$('m-drawing').value.trim(),image_url:($('m-image')?.value||'').trim()||null,discontinued:$('m-stage')?.value==='discontinued',stage:$('m-stage')?.value==='discontinued'?null:($('m-stage')?.value||null),new_sku:($('m-new-sku')?.value||'').trim()||null,use_new_sku:!!($('m-use-new-sku')?.checked),cc_project:($('m-cc-project')?.value||'').trim()||null,pl_notes:($('m-pl-notes')?.value||'').trim()||null,product_url:($('m-product-url')?.value||'').trim()||null,website:!!($('m-website')?.checked),force_backorder:!!($('m-force-bo')?.checked),build_to_order:!!($('m-build-to-order')?.checked),updated_at:new Date().toISOString()};
+  if(_catSub(payload))payload.is_subassembly=true;   /* [v23.231] saved too, so the server-side stock and backorder rules agree */
   // [AUDIT] Same as the Edit Part form: stock only moves when On Hand was actually edited, as a delta.
   const _ohEl=$('m-oh');const _ohChanged=!!(eid&&_ohEl&&String(_ohEl.value).trim()!==String(_ohEl.defaultValue).trim());const _ohTarget=payload.total_on_hand;
   if(eid)delete payload.total_on_hand;
@@ -23314,6 +23317,71 @@ function _tgkOpenItemFromCC(id,it,ev){
 }
 // an address like https://erp.example/?order=11024 opens Sales Orders on that order once the app has loaded
 try{var _orq=new URLSearchParams(location.search).get('order');if(_orq)_tgkOpenItemFromCC('qo'+Date.now(),{kind:'orders',ref:_orq},null);}catch(_e){}
+
+/* [v23.230] Master Lookup: "Project Workflow" box. When the SKU is the Finished SKU of a task on a Command Center project board,
+   show where that project is now and a button that opens it there. Read-only: the ERP never writes to the workflow. */
+(function(){
+  var CC='https://command.tgkmotorsport.com',cache={t:0,p:null},html={};
+  function css(){if(document.getElementById('pw-link-css'))return;var st=document.createElement('style');st.id='pw-link-css';st.textContent=
+    '.pw-link-item{padding:12px 16px;border-top:1px solid var(--border)}.pw-link-item:first-of-type{border-top:0}'
+   +'.pw-link-top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.pw-link-top b{font-size:var(--t-lg)}'
+   +'.pw-link-pri{font-size:var(--t-xs);font-weight:700;padding:2px 8px;border-radius:4px;text-transform:uppercase;letter-spacing:.05em}'
+   +'.pw-link-sub{font-size:var(--t-sm);color:var(--text2);margin:3px 0 8px}'
+   +'.pw-link-pipe{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px}'
+   +'.pw-link-st{font-size:var(--t-xs);padding:3px 8px;border-radius:4px;border:1px solid var(--border);color:var(--text3);white-space:nowrap}'
+   +'.pw-link-st.done{background:rgba(42,191,170,.14);border-color:rgba(42,191,170,.4);color:var(--teal)}'
+   +'.pw-link-st.cur{background:var(--teal);border-color:var(--teal);color:#fff;font-weight:700}'
+   +'.pw-link-nx{font-size:var(--t-sm);color:var(--text2);margin-bottom:10px}.pw-link-nx b{font-size:var(--t-xs);letter-spacing:.08em;color:var(--text3);margin-right:6px}'
+   +'.pw-link-open{height:32px;padding:0 14px;border-radius:6px;border:1px solid var(--teal);background:transparent;color:var(--teal);font-weight:700;font-size:var(--t-sm);cursor:pointer}'
+   +'.pw-link-open:hover{background:var(--teal);color:#fff}';document.head.appendChild(st);}
+  function load(){
+    if(cache.p&&Date.now()-cache.t<60000)return cache.p;cache.t=Date.now();
+    cache.p=(typeof db!=='undefined'&&db?db.from('workspace').select('data').eq('id','tgk_projects_data').limit(1):Promise.resolve({data:null}))
+      .then(function(r){var d=r&&r.data&&r.data[0]&&r.data[0].data;if(typeof d==='string'){try{d=JSON.parse(d);}catch(e){d=null;}}return d&&d.boards?d:null;})
+      .catch(function(){return null;});
+    return cache.p;
+  }
+  function norm(x){return String(x||'').trim().toUpperCase();}
+  function find(d,pn){
+    var out=[],k=norm(pn);if(!d||!k)return out;
+    d.boards.forEach(function(b){var D=b.data||{},cols=D.cols||[],tasks=D.tasks||{};
+      Object.keys(tasks).forEach(function(id){var t=tasks[id];if(!t||norm(t.finishedSku)!==k)return;
+        var ci=-1;cols.forEach(function(c,i){if((c.tasks||[]).indexOf(id)>=0)ci=i;});
+        var cur=cols[ci]||null,subs=(t.subtasks||[]).filter(function(x){return cur&&(x.stage||cur.id)===cur.id;}),open=subs.filter(function(x){return !x.done;});
+        out.push({b:b,t:t,id:id,cols:cols,ci:ci,cur:cur,subs:subs,next:open[0]||null});});});
+    return out;
+  }
+  var PRI={urgent:['Urgent','#6D28D9','#EDE9FE'],high:['High','#B91C1C','#FEE2E2'],medium:['Medium','#92400E','#FEF3C7'],low:['Low','#065F46','#D1FAE5']};
+  function card(m){
+    var t=m.t,pr=PRI[t.priority]||PRI.low,n=m.cols.length,pct=(typeof t.progress==='number')?t.progress:(n>1&&m.ci>=0?Math.round(m.ci/(n-1)*100):0);
+    var pipe=m.cols.map(function(c,i){return '<span class="pw-link-st'+(i<m.ci?' done':(i===m.ci?' cur':''))+'">'+(i<m.ci?'\u2713 ':'')+escHtml(c.name||'')+'</span>';}).join('');
+    var done=m.subs.length-m.subs.filter(function(x){return !x.done;}).length;
+    var nx=m.subs.length?(m.next?'<b>NEXT</b>'+escHtml(m.next.title||'')+' <span style="color:var(--text3)">('+done+'/'+m.subs.length+' in this stage)</span>':'<b>STAGE</b>\u2713 All tasks in this stage are complete'):'';
+    return '<div class="pw-link-item"><div class="pw-link-top"><b>'+escHtml(t.title||'Untitled')+'</b><span class="pw-link-pri" style="color:'+pr[1]+';background:'+pr[2]+'">'+pr[0]+'</span></div>'
+      +'<div class="pw-link-sub">'+escHtml(m.b.name||'Project')+' \u00b7 '+(m.cur?'Stage '+(m.ci+1)+' of '+n+': '+escHtml(m.cur.name||''):'No stage')+' \u00b7 '+pct+'%</div>'
+      +'<div class="pw-link-pipe">'+pipe+'</div>'+(nx?'<div class="pw-link-nx">'+nx+'</div>':'')
+      +'<button class="pw-link-open" data-b="'+escHtml(m.b.id||'')+'" data-t="'+escHtml(m.id)+'">Open in Project Workflow \u2192</button></div>';
+  }
+  function box(list){return '<div class="panel" style="padding:0"><div class="section-header">Project Workflow'+(list.length>1?' ('+list.length+')':'')+'</div>'+list.map(card).join('')+'</div>';}
+  function fill(){
+    css();
+    document.querySelectorAll('.pw-link-slot:not([data-done])').forEach(function(el){
+      var pn=el.getAttribute('data-pn');el.setAttribute('data-done','1');
+      if(html[pn])el.innerHTML=html[pn];
+      load().then(function(d){var l=find(d,pn);html[pn]=l.length?box(l):'';if(el.isConnected)el.innerHTML=html[pn];});
+    });
+  }
+  var tmr=null;
+  function arm(){if(tmr)return;tmr=setTimeout(function(){tmr=null;fill();},60);}
+  function start(){new MutationObserver(arm).observe(document.body,{childList:true,subtree:true});arm();}
+  if(document.body)start();else document.addEventListener('DOMContentLoaded',start);
+  document.addEventListener('click',function(e){
+    var b=e.target&&e.target.closest&&e.target.closest('.pw-link-open');if(!b)return;
+    var msg={source:'TGK_ERP',type:'OPEN_PROJECT',boardId:b.getAttribute('data-b'),taskId:b.getAttribute('data-t')};
+    if(window.parent!==window){try{window.parent.postMessage(msg,CC);return;}catch(_e){}}
+    window.open(CC+'/?project='+encodeURIComponent(msg.boardId)+':'+encodeURIComponent(msg.taskId),'_blank');
+  });
+})();
 // when running inside the Command Center, tell it this version understands lookup requests
 (function _tgkAnnounce(){
   if(window.parent===window)return;
@@ -23335,7 +23403,7 @@ async function _tgkSkuChangedFromCC(d){
       if(r&&!r.error&&r.data&&r.data[0]){
         var row=r.data[0];
         if(isPart)S.parts=[...S.parts,row].sort(function(a,b){return a.pn.localeCompare(b.pn);});
-        else{var dd=row.is_subassembly;S.assemblies=[...S.assemblies,{...row,is_subassembly:(dd===true||dd===false)?dd:(/^\d{2}-\d{4}/.test(row.pn||'')&&!isHWPack(row.pn))}].sort(function(a,b){return dispPn(a).localeCompare(dispPn(b));});}
+        else{var dd=row.is_subassembly;S.assemblies=[...S.assemblies,{...row,is_subassembly:_catSub(row)?true:((dd===true||dd===false)?dd:(/^\d{2}-\d{4}/.test(row.pn||'')&&!isHWPack(row.pn)))}].sort(function(a,b){return dispPn(a).localeCompare(dispPn(b));});}
       }
     }catch(e){console.warn('[CC] could not fetch the new SKU row:',e);}
   }
@@ -26465,6 +26533,7 @@ function assemblyDossier(pn){
     </div>
   </div>
   <div>
+    <div class="pw-link-slot" data-pn="${escHtml(pn)}"></div>
     <div class="panel" style="padding:0"><div class="section-header">Where Used (${whereUsedAsm.length} assemblies)</div>
       ${whereUsedAsm.length===0?'<div class="section-empty">Not used in any assembly BOM</div>':`<table><thead><tr><th>Assembly</th><th>Description</th><th>Qty Per</th><th>Asm Stock</th></tr></thead><tbody>
       ${whereUsedAsm.map(u=>{const _pa=asmByPn(u.parent);return `<tr style="cursor:pointer" onclick="lookupGo('assembly','${u.parent}')"><td class="pn" style="color:var(--teal)">${dispPn(_pa)||u.parent}</td><td style="font-size:var(--t-sm);color:var(--text2);max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(_pa?.description||'\u2014')}</td><td class="money-neutral">${u.qty}</td><td class="money-neutral">${_pa?.total_on_hand??''}</td></tr>`;}).join('')}</tbody></table>`}
@@ -26579,7 +26648,7 @@ function partDossier(pn){
   })()}
   <div class="grid-2">
   <div>
-    ${kitDossierPanelHtml(p.pn)}<div class="panel" style="padding:0"><div class="section-header">Where Used (${whereUsed.length} assemblies)</div>
+    <div class="pw-link-slot" data-pn="${escHtml(p.pn)}"></div>${kitDossierPanelHtml(p.pn)}<div class="panel" style="padding:0"><div class="section-header">Where Used (${whereUsed.length} assemblies)</div>
       ${whereUsed.length===0?'<div class="section-empty">Not used in any BOM</div>':`<table><thead><tr><th>Assembly</th><th>Description</th><th>Qty Per</th><th>Asm Stock</th></tr></thead><tbody>
       ${whereUsed.map(u=>{const asm=asmByPn(u.parent);return `<tr style="cursor:pointer" onclick="lookupGo('assembly','${u.parent}')">
         <td class="pn" style="color:var(--teal)">${dispPn(asm)||u.parent}</td><td style="font-size:var(--t-sm);color:var(--text2);max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(asm?.description||'—')}</td><td class="money-neutral">${u.qty}</td>
@@ -32083,13 +32152,15 @@ async function hdApply(orders,mode,who,split){
   var res=await hdPush(orders,mode,split),ok=[],bad=[],relIds=[];
   res.forEach(function(r){
     if(r.result==='released'||r.result==='held'||r.result==='already'){ok.push(r);
-      S._hdRecent=S._hdRecent||{};S._hdRecent[hdBare(r.order)]=Date.now();
+      S._hdRecent=S._hdRecent||{};S._hdRecent[hdBare(r.order)]=Date.now();if(S._hdNF)delete S._hdNF[r.order];
       if(mode==='release')relIds.push(hdBare(r.order));
       if(r.result!=='already'){
         S._hdLog=S._hdLog||[];S._hdLog.unshift({at:new Date().toISOString(),order:r.order,mode:mode,who:who});S._hdLog=S._hdLog.slice(0,40);
         if(who==='auto')hdNotify('Order #'+r.order+(mode==='release'?' was taken off hold automatically: every item is in stock or buildable':' was put on hold automatically: not enough in stock or buildable'));
       }}
-    else if(r.result!=='deferred'){bad.push(r);if(who==='auto'){S._hdFail=S._hdFail||{};S._hdFail[r.order]=Date.now();}}
+    else if(r.result!=='deferred'){bad.push(r);if(who==='auto'){S._hdFail=S._hdFail||{};S._hdFail[r.order]=Date.now();
+      /* [v23.232] ShipStation imports a little after the ERP gets the order: 'notfound' is 'not there yet', so ask again every 45 s for up to an hour instead of waiting the 10-minute error cooldown */
+      S._hdNF=S._hdNF||{};if(r.result==='notfound'){if(!S._hdNF[r.order])S._hdNF[r.order]=Date.now();}}}
   });
   if(relIds.length){   // released orders are never offered for holding again (one save for the batch)
     var cfg=hdCfg(),m=Object.assign({},cfg.dec),cut=Date.now()-90*864e5;Object.keys(m).forEach(function(k){if(!m[k]||new Date(m[k].at||0).getTime()<cut)delete m[k];});
@@ -32107,7 +32178,7 @@ async function hdTick(force){
   S._hdBusy=true;
   try{
     var plan=hdPlan(),fail=S._hdFail||{},now=Date.now();
-    var cool=function(o){return !(fail[o.n]&&now-fail[o.n]<10*60000);};
+    var nf=S._hdNF||{};var cool=function(o){var w=nf[o.n]&&now-nf[o.n]<60*60000?45000:10*60000;return !(fail[o.n]&&now-fail[o.n]<w);};
     var rel=cfg.release?plan.release.filter(function(o){return !o.manual&&cool(o);}):[];
     var hld=cfg.hold?plan.hold.concat(plan.review.filter(function(o){return o.willHold;})).filter(function(o){return o.auto&&cool(o);}):[];
     var done=0;
