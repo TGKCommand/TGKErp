@@ -17,7 +17,7 @@ I automated everything I can. What is left needs **your** accounts, so it is fou
    `bash supabase/pi-sandbox/bootstrap_sandbox.sh --org-id <ORG_ID>` (add `--dry-run` first to preview).
    It creates the sandbox, enables `pg_cron`/`pg_net`/Vault, runs the five SQL files, makes two test users, sets function secrets, deploys `pi-research` to the sandbox only, schedules the worker, creates the private repo `TGKPiSandbox` with the gated `pi-sandbox` Environment (you are the required reviewer), and stores the secrets there. It asks for the Anthropic key once (hidden).
 3. **Export the data (read-only, in the production SQL editor)** exactly as `EXPORT_SPEC.md` says, into a folder outside any repo (for example `~/tgk_exports`), then run:
-   `bash supabase/pi-sandbox/local_import.sh ~/tgk_exports`
+   `bash supabase/pi-sandbox/export_legacy.sh ~/tgk_exports` then `bash supabase/pi-sandbox/import_legacy_sandbox.sh ~/tgk_exports/workspace_export.json` (see EXPORT_SPEC.md)
    The raw files stay on your computer. Paste back only the counts-only summary it prints.
 4. **Tell me "sandbox ready"** (no keys). I then trigger the `verify` action and you click *Approve* on the Environment prompt in GitHub. I continue to the import review and Tests A, B, C; each run needs one approval click.
 

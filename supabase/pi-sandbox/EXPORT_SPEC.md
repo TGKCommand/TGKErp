@@ -1,28 +1,35 @@
-# Export specification (read-only, minimum data)
+# Legacy data export / import (corrected, Phase 10)
 
-Run in the **production** Supabase SQL editor. **Only `select` statements. Nothing is changed.** Export only what is listed; the exports stay on your computer (a folder outside any git repo) and are imported to the sandbox with `local_import.sh`. They are never committed or pasted into chat.
+Production table `workspace` has columns **`id`, `data` (jsonb), `updated_at`** (not `key`/`value`). The four legacy rows are
+`tgk_llv_v1`, `tgk_skus_v1`, `tgk_mapper_v2`, `tgk_mm_v1`. Nothing else is read, and no ERP table is needed.
 
-## A. The four legacy research rows (these keys only)
-```sql
-select key, value from workspace where key in ('tgk_llv_v1','tgk_skus_v1','tgk_mapper_v2','tgk_mm_v1') order by key;
+## Safe process
+1. **Export** exactly those four rows from production, read-only, to a local file outside the repo (`export_legacy.sh`).
+2. **Transfer** = that local file only. It is never committed, pasted into chat or uploaded.
+3. **Import into the SANDBOX** (`import_legacy_sandbox.sh`): copies the four rows into a sandbox-only `workspace` table, runs the idempotent importer, prints a counts-only reconciliation.
+4. Credentials: the production connection string and the sandbox service key are typed into hidden prompts. They are never printed, stored or sent to chat.
+5. Production source rows are never modified: the export session is `read only`, and the importer only SELECTs from `workspace`.
+6. Production import (later, after approval) runs entirely inside the production database from the SQL editor: no data leaves it.
+
+## Export (Codespaces, from the TGKErp repo root, branch feature/parts-intelligence-center)
+```bash
+sudo apt-get update && sudo apt-get install -y postgresql-client      # only if psql is missing
+bash supabase/pi-sandbox/export_legacy.sh ~/tgk_exports
 ```
-Save each `value` as `tgk_llv_v1.json`, `tgk_skus_v1.json`, `tgk_mapper_v2.json`, `tgk_mm_v1.json`. No other `workspace` rows are read. `local_import.sh` lists any field names that look commercial (cost, price, vendor, customer...) before it imports.
+Paste the PRODUCTION connection string at the hidden prompt (Dashboard > Connect > URI). Result: `~/tgk_exports/workspace_export.json` (mode 600) and a one-line-per-row count check.
 
-## B. ERP ride-height link SKUs (only the columns needed)
-Step 1, metadata only, no row data:
-```sql
-select column_name from information_schema.columns where table_schema='public' and table_name='parts' order by ordinal_position;
+Fallback without psql (SQL editor, select only): run
+`select jsonb_agg(jsonb_build_object('id',id,'data',data,'updated_at',updated_at) order by id) from workspace where id in ('tgk_llv_v1','tgk_skus_v1','tgk_mapper_v2','tgk_mm_v1');`
+and save the single result cell as `workspace_export.json` outside the repo.
+
+## Sandbox preparation (once, in the SANDBOX SQL editor, never production)
+Run, in this order: `supabase/pi-sandbox/legacy_workspace_sandbox.sql` (refuses to run if the ERP `parts` table exists) then `supabase/pi-release/legacy_import.sql`.
+
+## Import into the sandbox
+```bash
+bash supabase/pi-sandbox/import_legacy_sandbox.sh ~/tgk_exports/workspace_export.json
 ```
-Step 2, export **only** columns for: SKU, name/description, notes, vehicle application, OEM number replaced, measured dimensions. Do **not** include cost, price, vendor/supplier, stock, customer, order or margin columns. Template (replace the column list with the real names from step 1):
-```sql
-select sku, name, description  /* + application / oem_number / length columns if they exist */
-from parts where sku ilike 'TGK-LL-%' and sku not ilike 'TGK-LL-ADJ%' order by sku;
-```
-Save as `erp_rideheight_links.json` (a JSON array: in the SQL editor use `select coalesce(jsonb_agg(t),'[]') from ( <the select above> ) t`).
-Step 3, headlight links, **separately** (kept out of ride-height research; same column rule), `sku ilike 'TGK-LL-ADJ%'`, saved as `erp_headlight_links.json`.
+Accepts only the sandbox ref (`jorrsiirfvvdovabdubh`), refuses production, prompts (hidden) for the sandbox service_role key. Prints and saves `legacy_import_summary.json` (counts only, safe to share) beside the export; the detailed `legacy_import_detail.local.json` stays local. Re-running is harmless: identical source content is skipped.
 
-## C. Applications (fitment), only if stored in the ERP
-Only rows whose SKU matches `TGK-LL-%`, and only columns for vehicle (make, model, chassis, years) and SKU. No pricing or customer columns. If applications live only in the legacy dashboards or Shopify, say so; nothing is guessed.
-
-## D. What leaves your computer
-Only the counts-only summary printed by `local_import.sh` (record, inserted, duplicate, conflict, review counts). Original ids and payloads stay in the sandbox database and in your local `*.local.json` detail file.
+## What leaves your computer
+Only the counts-only summary. Original ids and payloads stay in the sandbox database and in your local detail file.

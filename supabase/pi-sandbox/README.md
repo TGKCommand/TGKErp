@@ -32,9 +32,8 @@ and no secret is ever pasted into chat: each secret is set by you in the dashboa
    It reports: authentication, model availability, rejection of a bad key, web-search compatibility, pause/resume, rate-limit headers and token usage. Paste back the JSON; it contains no key. Until it shows `"works": true` for web search, live functionality is **not** claimed.
 4. Usage tracking: the Anthropic console (Usage) is the source of truth for spend; the function caps itself at `PI_RATE_PER_MIN` calls and `max_uses` 5 searches per request.
 
-## 3. Importing the legacy records (after you export them - see EXPORT_SPEC.md)
-`SANDBOX_URL=... SANDBOX_SERVICE_KEY=... node --experimental-strip-types supabase/pi-sandbox/run_sandbox.ts import tgk_llv_v1=llv.json tgk_skus_v1=skus.json tgk_mapper_v2=mapper.json tgk_mm_v1=mm.json`
-Refuses production, keeps raw records with original ids, reports duplicates and conflicts, maps only the lowering-link dashboard into the knowledge base (unverified, headlight records excluded). Run it in your own shell, or send me the files and I will run it once I can reach the sandbox.
+## 3. Importing the legacy records
+See `EXPORT_SPEC.md` (corrected in Phase 10): `export_legacy.sh` (read-only, local file) then `import_legacy_sandbox.sh` (sandbox only, counts-only summary). The importer itself is `supabase/pi-release/legacy_import.sql`.
 
 ## 4. Scheduler validation run-book (sandbox)
 Using `scheduler_checks.sql` after each step:

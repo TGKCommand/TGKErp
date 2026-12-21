@@ -24,7 +24,8 @@ echo "--- static check: migration only touches pi_ objects"
 if grep -n -i -E '^\s*(alter table|drop table|truncate|delete from|update|insert into|create table( if not exists)?)\s+("?public"?\.)?"?(parts|assemblies|sales|purchases|po_lines|bom_lines|boms|dealers|profiles|fit_[a-z_]+|workspace|inv_corrections|audit_log|tickets|team_members)\b' "$MIG"; then
   echo "FAIL: migration writes to a non-pi table"; exit 1; fi
 echo "ok"
-echo "--- tests"; for f in 10_schema_tests.sql 20_queue_tests.sql 30_ingest_tests.sql 40_staff_role_tests.sql 50_preserve_tests.sql; do $P -f $f 2>&1 | grep -E 'PASS|FAIL|ERROR|ALL [A-Z]+ TESTS' | sed 's/^psql:[^ ]* //'; done
+echo "--- legacy importer (separate from the eight core migrations)"; PGOPTIONS="-c client_min_messages=warning" $P -f ../../pi-release/legacy_import.sql
+echo "--- tests"; for f in 10_schema_tests.sql 20_queue_tests.sql 30_ingest_tests.sql 40_staff_role_tests.sql 50_preserve_tests.sql 60_legacy_import_tests.sql; do $P -f $f 2>&1 | grep -E 'PASS|FAIL|ERROR|ALL [A-Z]+ TESTS' | sed 's/^psql:[^ ]* //'; done
 echo "--- commit-time behaviour (real transactions)"
 fail=0
 expect_fail() { if $P -c "$2" >/dev/null 2>&1; then echo "FAIL: $1 (committed)"; fail=1; else echo "PASS  $1"; fi; }
