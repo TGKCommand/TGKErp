@@ -127,3 +127,18 @@ test('normPosition: model wording maps to allowed positions; anything else is un
   for (const bad of ['left', 'driver side', '', null, undefined, 'ALL AXLES']) assert.equal(normPosition(bad), 'unspecified');
   assert.equal(normPosition('ALL'), 'all');
 });
+
+import { quoteIsCited, isHeadlightText } from '../../../functions/pi-research/anthropic.ts';
+test('quoteIsCited: pieces joined with "..." are checked against the cited text of the same page only', () => {
+  const cit = [{ url: 'https://a.example/p?utm_source=x', cited_text: 'Front Left (Driver\'s Side) | 4H0941285G | This is the most common number for the front left.' }, { url: 'https://b.example/q', cited_text: 'something else entirely about 4H0941999Z' }];
+  assert.equal(quoteIsCited('Front Left (Driver\'s Side) | 4H0941285G ... most common number for the front left.', 'https://www.a.example/p', cit), true);
+  assert.equal(quoteIsCited('4H0941285G is listed for the A8', 'https://a.example/p', cit), false);            // not in the cited text
+  assert.equal(quoteIsCited('Front Left (Driver\'s Side) | 4H0941285G', 'https://b.example/q', cit), false);   // cited text belongs to another page
+  assert.equal(quoteIsCited('short ... x', 'https://a.example/p', cit), false);                                // pieces too short to prove anything
+});
+test('isHeadlightText: catches headlight/headlamp leveling pages in English and German, leaves ride-height pages alone', () => {
+  assert.equal(isHeadlightText('HEADLAMP LEVEL CONTROL, rear'), true);
+  assert.equal(isHeadlightText('x', 'https://parts.audiusa.com/p/Audi__Q7/Headlight-Level-Sensor/64369282/4M0941310H.html'), true);
+  assert.equal(isHeadlightText('Niveausensor links hinten Leuchtweitenregelung'), true);
+  assert.equal(isHeadlightText('Audi A8 D4 Rear Left Height Control Sensor 4H0-941-309-C', 'https://aerosus.com/x'), false);
+});

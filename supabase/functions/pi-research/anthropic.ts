@@ -101,7 +101,7 @@ export function checkFindings(findings: any[], st: SearchState): { accepted: Che
     if (!real) { rejected.push({ finding: f, reason: 'source_url did not appear in the search results' }); continue; }
     if (quote.length < 12) { rejected.push({ finding: f, reason: 'no usable quote' }); continue; }
     const q = norm(quote);
-    const verified = st.citations.some((c) => urlKey(c.url) === urlKey(url) && (norm(c.cited_text).includes(q) || (norm(c.cited_text).length >= 20 && q.includes(norm(c.cited_text)))));
+    const verified = quoteIsCited(quote, url, st.citations);
     accepted.push({ finding: f, mode: verified ? 'quote_verified' : 'url_only', sourceUrl: real, domain: domainOf(real), quote });
   }
   return { accepted, rejected };
@@ -138,4 +138,18 @@ export function classify(i: { searches: number; resultCount: number; errors: str
   if (i.conflicts > 0) return 'conflicting';
   if (i.accepted === 0 || i.unverified > 0) return 'unverified';
   return 'completed';
+}
+
+/** A quote counts as verified when its text really appears in what the search tool cited for that same page. Quotes the model joins with "..." are checked piece by piece (each piece >= 12 characters). */
+export function quoteIsCited(quote: string, url: string, citations: { url: string; cited_text: string }[]): boolean {
+  const cited = norm(citations.filter((c) => urlKey(c.url) === urlKey(url)).map((c) => c.cited_text).join(' '));
+  if (!cited) return false;
+  const pieces = quote.split(/\.{3}|\u2026/).map(norm).filter((x) => x.length >= 12);
+  if (pieces.length === 0) return false;
+  return pieces.every((p) => cited.includes(p));
+}
+
+/** Headlight-leveling pages are never ride-height links, whatever the model labelled them. Checked on the quote, the URL and the page title. */
+export function isHeadlightText(...texts: (string | undefined | null)[]): boolean {
+  return /head\s?(light|lamp)|leuchtweite|scheinwerfer|light[\s-]*level|lwr\b|headlamp/i.test(texts.filter(Boolean).join(' '));
 }
