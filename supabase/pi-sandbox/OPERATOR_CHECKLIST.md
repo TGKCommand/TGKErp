@@ -39,7 +39,7 @@
 10. **JON** GitHub > *New repository* > **Private**, name `TGKPiSandbox`. Add me to it the same way the other repos are authorised (tell me when it exists).
 11. **JON** In that repo add the file `.github/workflows/pi-sandbox-run.yml` (copy of `supabase/pi-sandbox/workflow/pi-sandbox-run.yml`).
 12. **JON** In `TGKPiSandbox` > *Settings > Secrets and variables > Actions*, create 4 secrets: `SANDBOX_URL` (e.g. `https://abcd1234.supabase.co`), `SANDBOX_SERVICE_KEY`, `SANDBOX_OWNER_ID` (the admin UUID), `ANTHROPIC_API_KEY`.
-13. **CLAUDE** Push a `requests/verify` workflow run, read the result, and report: authentication, model availability, web search, pause/resume, rate-limit headers, token usage, real API errors. If you prefer your own machine instead:
+13. **CLAUDE** Trigger the workflow with action `verify` (or ask you to click *Run workflow*), read `results/verify_*.json`, and report: authentication, model availability, web search, pause/resume, rate-limit headers, token usage, real API errors. If you prefer your own machine instead:
     `ANTHROPIC_API_KEY=... node --experimental-strip-types supabase/pi-sandbox/verify_anthropic.ts` then paste the JSON (it holds no key).
 
 ## Part D. Existing TGK data (JON exports, CLAUDE imports)
