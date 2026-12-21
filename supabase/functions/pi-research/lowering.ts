@@ -9,6 +9,7 @@ export interface LegacyLink {
   make?: string; model?: string; chassis?: string; ys?: number | string; ye?: number | string; region?: string; suspsys?: string; senstype?: string; senscount?: number | string;
   senspn?: string; lenF?: number | string; lenR?: number | string; thread?: string; adjrange?: string; endfitting?: string; endfittingLower?: string;
   rodDiameterMM?: number | string; endHoleType?: string; pos?: string; drop?: number | string; status?: string;
+  __legacyId?: string;   // the record's original identifier in the dashboard, kept on the evidence
 }
 export interface ImportReport { records: number; vehicles: number; parts: number; specs: number; vehicleParts: number; excluded: { index: number; reason: string }[]; needsReview: { index: number; reason: string }[]; skipped: { index: number; reason: string }[] }
 
@@ -41,7 +42,7 @@ export async function importLegacyLinks(db: Db, records: LegacyLink[], projectId
     if (have.length) {
       const ev = await call(db, 'pi_ingest_evidence', { evidence_type: 'manual_note', project_id: projectId, confidence: 50,
         claim: `Lowering Link Dashboard record: ${r.make} ${r.model} ${r.chassis ?? ''} ${position} sensor ${pn}: ${have.map(([k, n, t]) => `${k}=${n ?? t}`).join(', ')}`,
-        extracted: { source: 'legacy lowering link dashboard', status: r.status ?? null, drop: r.drop ?? null, imported: true } });
+        extracted: { source: 'legacy lowering link dashboard', legacy_id: r.__legacyId ?? null, status: r.status ?? null, drop: r.drop ?? null, imported: true } });
       for (const [k, n, t, u] of have) { const s = await call(db, 'pi_ingest_spec', { part_number_id: part.id, spec_key: k, value_num: n, value_text: t, unit: u, evidence_id: ev.id, project_id: projectId }); if (s.inserted) rep.specs++; }
     }
   }
