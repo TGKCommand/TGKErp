@@ -1,0 +1,17 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { db, sql, asUser } from './helpers.ts';
+
+test('pi_tick_valid: matches only the Vault secret; short, missing and wrong values refused; only the service role may call it', async () => {
+  await sql(`delete from vault.secrets where name = 'pi_tick_secret'`);
+  assert.equal((await db.rpc('pi_tick_valid', { secret: 'x'.repeat(40) })).data, false);                       // no secret stored
+  const good = 'g'.repeat(48);
+  await sql(`insert into vault.secrets (name, secret) values ('pi_tick_secret', '${good}')`);
+  assert.equal((await db.rpc('pi_tick_valid', { secret: good })).data, true);
+  assert.equal((await db.rpc('pi_tick_valid', { secret: good + 'x' })).data, false);
+  assert.equal((await db.rpc('pi_tick_valid', {})).data, false);
+  await sql(`delete from vault.secrets where name = 'pi_tick_secret'; insert into vault.secrets (name, secret) values ('pi_tick_secret', 'short')`);
+  assert.equal((await db.rpc('pi_tick_valid', { secret: 'short' })).data, false);                              // too short to trust
+  await sql(`delete from vault.secrets where name = 'pi_tick_secret'`);
+  await assert.rejects(asUser('00000000-0000-0000-0000-000000000001', `select pi_tick_valid('{}'::jsonb)`), /permission|42501/);
+});

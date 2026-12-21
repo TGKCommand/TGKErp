@@ -2,9 +2,9 @@
 // Called by (a) the scheduler (pg_cron/pg_net or the GitHub Actions fallback) with header x-pi-tick-secret, or
 // (b) a signed-in staff browser with its normal session token, as a "kick" right after a project is started.
 // Either way it only drains the queue; all authority over what may be written lives in Postgres.
-// Required secrets: PI_TICK_SECRET. Anthropic key: ANTHROPIC_API_KEY (or the name given in PI_ANTHROPIC_SECRET_NAME).
+// Scheduler secret: either the function secret PI_TICK_SECRET, or the Vault secret 'pi_tick_secret' (checked by pi_tick_valid; nothing to type anywhere). Anthropic key: ANTHROPIC_API_KEY (or the name given in PI_ANTHROPIC_SECRET_NAME).
 import { createClient } from 'npm:@supabase/supabase-js@2';
-import { tick } from './engine.ts';
+import { tick as runTick } from './engine.ts';
 import type { Db, EngineConfig } from './types.ts';
 
 const env = (k: string) => Deno.env.get(k) ?? '';
@@ -15,7 +15,14 @@ Deno.serve(async (req) => {
   if (req.method !== 'POST') return json({ error: 'POST only' }, 405);
   const url = env('SUPABASE_URL'); const serviceKey = env('SUPABASE_SERVICE_ROLE_KEY');
   let who = '';
-  if (safeEqual(req.headers.get('x-pi-tick-secret') ?? '', env('PI_TICK_SECRET'))) who = 'scheduler';
+  const tick = req.headers.get('x-pi-tick-secret') ?? '';
+  const tickOk = async () => {
+    if (!tick) return false;
+    if (safeEqual(tick, env('PI_TICK_SECRET'))) return true;                    // option 1: a function secret
+    const r = await createClient(url, serviceKey, { auth: { persistSession: false } }).rpc('pi_tick_valid', { p: { secret: tick } });   // option 2: the Vault value, checked inside Postgres
+    return r.data === true;
+  };
+  if (await tickOk()) who = 'scheduler';
   else {
     const token = (req.headers.get('authorization') ?? '').replace(/^Bearer\s+/i, '');
     if (!token) return json({ error: 'unauthorised' }, 401);
@@ -33,6 +40,6 @@ Deno.serve(async (req) => {
     fetchFn: fetch, worker: `${who}-${crypto.randomUUID().slice(0, 8)}`, rateLimitPerMinute: Number(env('PI_RATE_PER_MIN')) || 20,
     stepTimeoutMs: 100_000, leaseSeconds: 150, maxSearchRounds: 4, maxSearchUses: 5, now: () => Date.now(),
   };
-  const summary = await tick(db, cfg, 110_000);
+  const summary = await runTick(db, cfg, 110_000);
   return json({ ok: true, ...summary });
 });

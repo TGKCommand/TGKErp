@@ -13,3 +13,7 @@ grant usage on schema public to anon, authenticated, service_role;
 -- the existing ERP table the migration reads (shape taken from the nightly backup header: id, email, full_name, role)
 create table if not exists profiles (id uuid primary key references auth.users(id), email text, full_name text, role text, created_at timestamptz default now());
 grant select on profiles to authenticated;
+-- Vault stand-in (name, decrypted_secret, created_at) so pi_tick_valid can be tested.
+create schema if not exists vault;
+create table if not exists vault.secrets (id uuid primary key default gen_random_uuid(), name text, secret text, created_at timestamptz default now());
+create or replace view vault.decrypted_secrets as select id, name, secret as decrypted_secret, created_at from vault.secrets;
