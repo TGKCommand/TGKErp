@@ -16,7 +16,11 @@ create or replace function pi_norm_pn(t text) returns text
 
 create or replace function pi_norm_url(t text) returns text
   language sql immutable parallel safe as $$
-  select nullif(lower(regexp_replace(regexp_replace(split_part(coalesce(t,''), '#', 1), '^https?://(www\.)?', '', 'i'), '/+$', '')), '')
+  -- drops the scheme, www., #fragment, tracking-only query parameters (utm_*, ref, fbclid, gclid...) and trailing slashes; real query parameters (product ids) are kept
+  select nullif(lower(regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(
+           split_part(coalesce(t,''), '#', 1), '^https?://(www\.)?', '', 'i'),
+           '([?&])(utm_[a-z_]+|ref|fbclid|gclid|mc_cid|mc_eid)=[^&]*', '\1', 'gi'),
+           '\?&+', '?'), '&&+', '&'), '[?&]+$', ''), '/+$', '')), '')
 $$;
 
 create or replace function pi_norm_txt(t text) returns text
@@ -40,7 +44,7 @@ do $$ begin create type pi_verification as enum
    'strong_evidence', 'unverified', 'rejected');
 exception when duplicate_object then null; end $$;
 
-do $$ begin create type pi_relation as enum ('direct_interchange', 'potential_interchange', 'not_compatible');
+do $$ begin create type pi_relation as enum ('direct_interchange', 'potential_interchange', 'not_compatible', 'insufficient_evidence');
 exception when duplicate_object then null; end $$;
 
 do $$ begin create type pi_evidence_type as enum
@@ -292,6 +296,7 @@ create table if not exists pi_crossrefs (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   check (left_part_id < right_part_id),             -- one row per pair; callers order the pair
+  check (relation <> 'insufficient_evidence' or status = 'unverified'),
   unique (left_part_id, right_part_id)
 );
 
@@ -428,6 +433,7 @@ create constraint trigger pi_application_evidence_ck after insert or update of s
 create or replace function pi_check_crossref_evidence() returns trigger language plpgsql as $$
 declare strong int; srcs int; total int;
 begin
+  if new.relation = 'insufficient_evidence' then return null; end if;   -- an honest "we do not know yet" needs no proof
   select count(*) into total from pi_crossref_evidence where crossref_id = new.id;
   if total = 0 then
     raise exception 'cross-reference % has no evidence', new.id using errcode = '23514';
@@ -450,6 +456,28 @@ end $$;
 drop trigger if exists pi_crossref_evidence_ck on pi_crossrefs;
 create constraint trigger pi_crossref_evidence_ck after insert or update of relation, status on pi_crossrefs
   deferrable initially deferred for each row execute function pi_check_crossref_evidence();
+
+
+-- ---------------------------------------------------------------------------------------- approvals are admin-only
+-- Only an administrator (admin / super_user) can set a verified status. The research engine runs as service_role,
+-- has no signed-in user, and is therefore always refused: it can propose, never approve.
+-- postgres / supabase_admin / true superusers are the project owner in the SQL editor (maintenance and test fixtures).
+create or replace function pi_guard_approval() returns trigger language plpgsql as $$
+begin
+  if new.status in ('verified_manufacturer', 'verified_oem_doc', 'verified_measurement', 'verified_installation', 'strong_evidence')
+     and (tg_op = 'INSERT' or old.status is distinct from new.status)
+     and not pi_is_admin() and current_user not in ('postgres', 'supabase_admin')
+     and not exists (select 1 from pg_roles r where r.rolname = current_user and r.rolsuper) then
+    raise exception 'only an administrator can approve (%) on %', new.status, tg_table_name using errcode = '42501';
+  end if;
+  return new;
+end $$;
+do $$ declare t text; begin
+  foreach t in array array['pi_applications', 'pi_crossrefs', 'pi_vehicle_parts', 'pi_opportunities'] loop
+    execute format('drop trigger if exists %I on %I', t || '_approval_guard', t);
+    execute format('create trigger %I before insert or update of status on %I for each row execute function pi_guard_approval()', t || '_approval_guard', t);
+  end loop;
+end $$;
 
 -- ---------------------------------------------------------------------------------------- views: freshness and conflicts
 create or replace view pi_evidence_freshness with (security_invoker = true) as
