@@ -17,3 +17,6 @@ grant select on profiles to authenticated;
 create schema if not exists vault;
 create table if not exists vault.secrets (id uuid primary key default gen_random_uuid(), name text, secret text, created_at timestamptz default now());
 create or replace view vault.decrypted_secrets as select id, name, secret as decrypted_secret, created_at from vault.secrets;
+
+-- Supabase does not leave new functions executable by PUBLIC; mirror that so missing grants show up in tests.
+alter default privileges in schema public revoke execute on functions from public;

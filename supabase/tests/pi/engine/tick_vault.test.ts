@@ -15,3 +15,10 @@ test('pi_tick_valid: matches only the Vault secret; short, missing and wrong val
   await sql(`delete from vault.secrets where name = 'pi_tick_secret'`);
   await assert.rejects(asUser('00000000-0000-0000-0000-000000000001', `select pi_tick_valid('{}'::jsonb)`), /permission|42501/);
 });
+
+test('every pi_* function the engine may reach is executable by service_role (Supabase gives PUBLIC no implicit execute)', async () => {
+  const missing = await sql(`select coalesce(string_agg(p.proname, ','), '') from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'public' and p.proname like 'pi\\_%' and p.prokind = 'f' and not has_function_privilege('service_role', p.oid, 'execute')
+      and p.proname not in ('pi_guard_approval') and p.prorettype <> 'trigger'::regtype`);
+  assert.equal(missing, '');
+});

@@ -9,12 +9,13 @@ MIG2="../../migrations/20261221000100_pi_stage2_engine.sql"
 MIG3="../../migrations/20261221000200_pi_legacy_staging.sql"
 MIG4="../../migrations/20261221000300_pi_sandbox_runner.sql"
 MIG5="../../migrations/20261221000400_pi_tick_vault.sql"
+MIG6="../../migrations/20261221000500_pi_service_role_helper_grants.sql"
 psql -qX -d postgres -c "drop database if exists pi_test" -c "create database pi_test"
 P="psql -qX -v ON_ERROR_STOP=1 -d pi_test"
 $P -f 00_supabase_stub.sql
 echo "--- migration, first run";  PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG"
 echo "--- migration, second run (must be harmless)"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG"
-echo "--- stage 2 migration, twice"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG2"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG2"; for i in 1 2; do PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG3"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG4"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG5"; done
+echo "--- stage 2 migration, twice"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG2"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG2"; for i in 1 2; do PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG3"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG4"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG5"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG6"; done
 echo "--- static check: migration only touches pi_ objects"
 if grep -n -i -E '^\s*(alter table|drop table|truncate|delete from|update|insert into|create table( if not exists)?)\s+("?public"?\.)?"?(parts|assemblies|sales|purchases|po_lines|bom_lines|boms|dealers|profiles|fit_[a-z_]+|workspace|inv_corrections|audit_log|tickets|team_members)\b' "$MIG"; then
   echo "FAIL: migration writes to a non-pi table"; exit 1; fi
@@ -33,7 +34,7 @@ expect_ok "commit accepted: application and its evidence in one transaction" \
 echo "--- research engine (TypeScript, mocked Anthropic, real Postgres)"
 psql -qX -d postgres -c "drop database if exists pi_test_engine" -c "create database pi_test_engine"
 PE="psql -qX -v ON_ERROR_STOP=1 -d pi_test_engine"
-$PE -f 00_supabase_stub.sql; for m in "$MIG" "$MIG2" "$MIG3" "$MIG4" "$MIG5"; do PGOPTIONS="-c client_min_messages=warning" $PE -f "$m"; done
+$PE -f 00_supabase_stub.sql; for m in "$MIG" "$MIG2" "$MIG3" "$MIG4" "$MIG5" "$MIG6"; do PGOPTIONS="-c client_min_messages=warning" $PE -f "$m"; done
 if PI_TEST_DB=pi_test_engine node --experimental-strip-types --disable-warning=ExperimentalWarning --test --test-concurrency=1 engine/*.test.ts 2>&1 | tee /tmp/pi_engine_tests.log | grep -E "^(✔|✖|# (pass|fail))|not ok" ; then :; fi
 grep -q "^# fail 0" /tmp/pi_engine_tests.log || { echo "FAIL: engine tests"; fail=1; }
 [ "$fail" = 0 ] && echo "ALL TESTS PASSED" || { echo "SOME TESTS FAILED"; exit 1; }
