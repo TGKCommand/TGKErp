@@ -9,7 +9,7 @@ and no secret is ever pasted into chat: each secret is set by you in the dashboa
 |---|---|
 | Project | A new, empty Supabase project (free tier is enough). Call it e.g. `tgk-pi-sandbox`. |
 | Tables | Created by the migrations: 26 `pi_*` tables from stage 1, 7 more from stage 2, plus 4 views and 13 seeded categories. Plus a minimal `profiles` table (prereqs.sql). **No ERP tables are needed or copied.** |
-| Migrations (in this order) | `supabase/pi-sandbox/prereqs.sql`, then `migrations/20261221000000_pi_stage1_schema.sql`, `20261221000100_pi_stage2_engine.sql`, `20261221000200_pi_legacy_staging.sql`. All idempotent. SQL editor or `supabase db push` against the sandbox ref only. |
+| Migrations (in this order) | `supabase/pi-sandbox/prereqs.sql`, then `migrations/20261221000000_pi_stage1_schema.sql`, `20261221000100_pi_stage2_engine.sql`, `20261221000200_pi_legacy_staging.sql`, and `20261221000300_pi_sandbox_runner.sql`. All idempotent. SQL editor or `supabase db push` against the sandbox ref only. |
 | Extensions | `pg_cron`, `pg_net`, and Vault (`supabase_vault`). Dashboard > Database > Extensions. |
 | Edge function | `pi-research` only (`supabase functions deploy pi-research --no-verify-jwt --project-ref <SANDBOX_REF>`). `anthropic-proxy` and the other functions are not needed. |
 | Function secrets (names only) | `PI_TICK_SECRET` (long random string you invent), `ANTHROPIC_API_KEY` (the separate limited key; or any name plus `PI_ANTHROPIC_SECRET_NAME=<that name>`). Optional: `PI_MODEL`, `PI_RATE_PER_MIN`, `PI_ANTHROPIC_URL`. `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are provided automatically **by the sandbox project itself** (they are the sandbox's, not production's). |
@@ -18,11 +18,11 @@ and no secret is ever pasted into chat: each secret is set by you in the dashboa
 
 ## 1. Steps
 1. Create the sandbox project. Note its ref (not production's `piamamighqiielfztgic`).
-2. SQL editor: run `prereqs.sql`, then the three migrations in order. Do not run `supabase/tests/pi/00_supabase_stub.sql` - it is for local test databases only and must never be run in Supabase.
+2. SQL editor: run `prereqs.sql`, then all four migrations in timestamp order, including `20261221000300_pi_sandbox_runner.sql`. Do not run `supabase/tests/pi/00_supabase_stub.sql` - it is for local test databases only and must never be run in Supabase.
 3. Sign up two users; insert their `profiles` rows (see prereqs.sql).
 4. Set the function secrets, deploy `pi-research` to the sandbox ref.
 5. Enable extensions, fill in and run `schedule.sql.template` (sandbox URL and the same `PI_TICK_SECRET`).
-6. Optional, to let me work against it: tell me the sandbox ref and either link a Supabase connector to this chat for that project, or allow the sandbox host. Give me a sandbox service key only if you are comfortable; it protects nothing real. Do not paste keys in chat - use a connector or run the scripts yourself and send the JSON output.
+6. The supported automation route is the private `TGKPiSandbox` GitHub Actions runner. Its Environment secrets must be gated by your approval. Never paste any key into chat. If the GitHub connector cannot create the private repository, run `bootstrap_sandbox.sh` from your authenticated local checkout.
 
 ## 2. Anthropic key (separate, limited)
 1. console.anthropic.com > create a **new workspace** called `tgk-pi-sandbox`, set its monthly spend limit low (e.g. $10), and create an API key inside it. Use no existing key.
