@@ -6,7 +6,7 @@ import { domainOf } from './anthropic.ts';
 export interface OppInputs {
   vehicles: { id: string; make: string; model: string; chassis_code: string | null }[];
   our_parts: { part_number_id: string }[];
-  vehicle_parts: { vehicle_id: string; part_number_id: string; status: string; component?: string | null; evidence_confidence?: number | null }[];
+  vehicle_parts: { vehicle_id: string; part_number_id: string; status: string; component?: string | null; applicability?: string | null; evidence_confidence?: number | null }[];
   crossrefs: { id: string; left: string; right: string; relation: string; status: string; confidence: number; strong: boolean }[];
   competitors: { vehicle_id: string; competitor_id: string; price: number | null; name?: string | null; url?: string | null; manufacturer?: string | null; price_verified?: boolean }[];
   coverage: { vehicle_id: string; topic: string; outcome: string }[];
@@ -122,10 +122,10 @@ export const MIN_EVIDENCE_CONFIDENCE = 55;
 export const MIN_VERIFIED_PRICES = 3;
 const USABLE_COMPONENTS = new Set(['link_rod', 'sensor_with_link']);   // unknown / unclassified / sensor_only never feed an opportunity
 
-/** Inputs as the opportunity engine may see them: only classified parts, only genuine non-TGK competitors, and a price only when it was verified. */
+/** Inputs as the opportunity engine may see them: only classified parts whose fitment to the target vehicle is confirmed, only genuine non-TGK competitors, and a price only when it was verified. */
 export function prepareInputs(inp: OppInputs): OppInputs {
   return { ...inp,
-    vehicle_parts: inp.vehicle_parts.filter((vp) => USABLE_COMPONENTS.has(String(vp.component))),
+    vehicle_parts: inp.vehicle_parts.filter((vp) => USABLE_COMPONENTS.has(String(vp.component)) && vp.applicability === 'confirmed'),   // fitment for THIS vehicle must be explicitly confirmed on the source page
     competitors: inp.competitors.filter((c) => !isTgkOwned({ name: c.name, manufacturer: c.manufacturer, url: c.url })).map((c) => (c.price_verified === true ? c : { ...c, price: null })) };
 }
 

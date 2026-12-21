@@ -1,6 +1,7 @@
 // Shared types. Only erasable TypeScript syntax is used (no enums, no parameter properties) so the same files run
 // unchanged under Deno (the edge function) and under Node's type stripping (the tests).
 
+import type { PageFetch } from './pagefetch.ts';
 export type Outcome = 'completed' | 'no_results' | 'source_unavailable' | 'search_failed' | 'conflicting' | 'unverified';
 
 export interface RpcResult { data: any; error: { message: string; code?: string } | null }
@@ -14,6 +15,7 @@ export interface ClaimedStep {
 }
 
 export interface EngineConfig {
+  pageFetch: PageFetch;             // retrieves the real source page (tests pass a stub; production uses makePageFetch)
   apiKey: string | null;            // server-side secret; never logged, never returned
   model: string;
   anthropicUrl: string;

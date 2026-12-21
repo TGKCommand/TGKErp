@@ -69,7 +69,7 @@ test('nothing is accepted without grounding: invented URL, number missing from q
   assert.ok(out.rejected.some((r: string) => r.includes('not present in the quote')));
   assert.equal(await count(`select count(*) from pi_part_numbers where number_norm in ('GHOST111222', '8K0941273A', 'NOTINQUOTE99')`), 0, 'rejected findings leave no rows');
   assert.equal(await count(`select count(*) from pi_component_specs where value_num in (999, 777)`), 0, 'numbers that are not in the quote are never stored');
-  assert.equal(await sql(`select e.evidence_type || ':' || e.confidence from pi_evidence e where e.claim like '4H0616571B%' or e.claim like '4H0 616 571 B%' limit 1`), 'ai_summary:40', 'a finding whose quote is not in the cited text is capped at 40 as an AI summary');
+  assert.equal(await sql(`select e.evidence_type || ':' || e.confidence from pi_evidence e where e.claim like '4H0616571B%' or e.claim like '4H0 616 571 B%' limit 1`), 'ai_summary:30', 'a finding whose quote is not in the cited text is an AI summary; with no verified passage its class is unknown, so the cap is 30');
   assert.ok(out.dropped_specs >= 2, 'numbers not in the quote were dropped (999 from the unverified quote, 777 from the verified one)');
   assert.equal(out.outcome, 'unverified');
 });
@@ -352,17 +352,19 @@ test('Phase 6: competitors - TGK Motorsport and Nemesis Autosport excluded; sens
   const j = await start({ make: 'Audi', model: 'A4 phase6 comp', suspension_system: 'air' });
   await drain(cfg(fetchFn));
   const ss = await steps(j.job_id); const cs = kind(ss, 'competitor_search').output; const op = kind(ss, 'opportunity');
-  assert.equal(cs.competitors, 1, JSON.stringify(cs)); assert.equal(cs.excluded_tgk, 2);
+  assert.equal(cs.competitors, 3, JSON.stringify(cs)); assert.equal(cs.excluded_tgk, 2);   // 1 genuine link + 2 restricted records (sensor assembly, unproven class)
+  assert.deepEqual(cs.components, { link_rod: 1, sensor_with_link: 1, unknown: 1 });
   const rej = cs.rejected.join(' | ');
-  assert.match(rej, /TGK-owned product or storefront/); assert.match(rej, /not a genuine lowering link \(sensor_with_link/); assert.match(rej, /not a genuine lowering link \(unknown/);
-  assert.equal(await sql(`select string_agg(cp.name || ':' || cp.price, ',') from pi_competitor_products cp join pi_competitor_applications ca on ca.competitor_product_id = cp.id join pi_vehicles v on v.id = ca.vehicle_id where v.model = 'A4 phase6 comp'`), 'Racingline Lowering Links VWR436000:199.00', 'only the genuine competitor was stored, with its verified price');
+  assert.match(rej, /TGK-owned product or storefront/); 
+  assert.equal(await sql(`select string_agg(cp.name || ':' || coalesce(cp.price::text, 'none') || ':' || cp.component, ',' order by cp.name) from pi_competitor_products cp where cp.source_id in (select id from pi_sources where url like '%racing.example%' or url like '%sensors.example%')`),
+    'Level sensor with linkages:none:sensor_with_link,Mystery ride height part:none:unknown,Racingline Lowering Links VWR436000:199.00:link_rod', 'sensor assemblies and unproven products are stored with their class and NO price; the real link keeps its verified price');
+  assert.equal(await count(`select count(*) from pi_competitor_applications ca join pi_vehicles v on v.id = ca.vehicle_id where v.model = 'A4 phase6 comp'`), 0, 'the page never names the target vehicle, so no fitment link is recorded');
   assert.equal(await count(`select count(*) from pi_competitor_products where name ilike '%tgk%' or url ilike '%nemesis%'`), 0, 'no TGK / Nemesis row exists');
   // the gate: one verified price, no reference price / complexity / population -> no opportunity, no score, and the reasons are listed
   assert.equal(op.status, 'completed'); assert.equal(op.outcome, 'unverified');
   assert.equal(op.output.stored_opportunities, 0); assert.equal(op.output.scores_generated, 0);
   assert.equal(await count(`select count(*) from pi_opportunities where project_id = '${j.project_id}'`), 0, 'no opportunity row was written');
-  assert.ok(op.output.blocked.length >= 1); const m = JSON.stringify(op.output.blocked);
-  assert.match(m, /1 of 3 required/); assert.match(m, /reference price/); assert.match(m, /population/);
+  assert.equal(op.output.groups, 0, 'no part has fitment confirmed for the target vehicle, so there is nothing to group or score');
   assert.ok(!/"score"/.test(JSON.stringify(op.output)), 'the step output carries no score');
 });
 

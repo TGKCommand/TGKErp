@@ -129,7 +129,7 @@ interface Opts { conf?: number | null; component?: string | null; prices?: { url
 function inputs(o: Opts = {}): OppInputs {
   const prices = o.prices ?? [];
   return { vehicles: [V('v1')], our_parts: [],
-    vehicle_parts: [{ vehicle_id: 'v1', part_number_id: 'p1', status: 'unverified', component: o.component === undefined ? 'sensor_with_link' : o.component, evidence_confidence: o.conf === undefined ? 70 : o.conf }],
+    vehicle_parts: [{ vehicle_id: 'v1', part_number_id: 'p1', status: 'unverified', component: o.component === undefined ? 'sensor_with_link' : o.component, applicability: (o as any).appl === undefined ? 'confirmed' : (o as any).appl, evidence_confidence: o.conf === undefined ? 70 : o.conf }],
     crossrefs: [],
     competitors: prices.map((p, i) => ({ vehicle_id: 'v1', competitor_id: 'c' + i, price: p.price, name: p.name ?? 'Lowering Link Kit ' + i, url: p.url, manufacturer: p.manufacturer ?? null, price_verified: p.verified ?? true })),
     coverage: o.searched === false ? [] : [{ vehicle_id: 'v1', topic: 'competitors', outcome: 'completed' }] };

@@ -3,6 +3,7 @@
 // present, and (for numbers) the number appears in the quote.
 import type { EngineConfig, Outcome } from './types.ts';
 import { StepError, StepDefer } from './types.ts';
+import type { PageResult } from './pagefetch.ts';
 
 export interface ResultRef { url: string; title: string }
 export interface Citation { url: string; cited_text: string; title?: string }
@@ -85,7 +86,11 @@ export function parseFindings(text: string): any[] | null {
 }
 
 export type Mode = 'quote_verified' | 'url_only';
-export interface Checked { finding: any; mode: Mode; sourceUrl: string; domain: string; quote: string }
+/** How far a quote was checked. Only `full_page` (the quote was found in the retrieved page text) counts as verified.
+ *  full_page: found on the fetched page | page_mismatch: page fetched but the quote is not on it | search_snippet: only the search tool's snippet contains it
+ *  url_only: nothing but a URL | inaccessible: the page could not be fetched (and no snippet backs the quote) */
+export type Basis = 'full_page' | 'page_mismatch' | 'search_snippet' | 'url_only' | 'inaccessible';
+export interface Checked { finding: any; mode: Mode; sourceUrl: string; domain: string; quote: string; basis?: Basis; page?: PageResult | null; snippetCited?: boolean }
 export interface Rejected { finding: any; reason: string }
 
 /** Source-grounding checks shared by every research step. Type-specific rules (numbers, prices) are applied by the callers using `mode`. */
@@ -102,7 +107,7 @@ export function checkFindings(findings: any[], st: SearchState): { accepted: Che
     if (quote.length < 12) { rejected.push({ finding: f, reason: 'no usable quote' }); continue; }
     const q = norm(quote);
     const verified = quoteIsCited(quote, url, st.citations);
-    accepted.push({ finding: f, mode: verified ? 'quote_verified' : 'url_only', sourceUrl: real, domain: domainOf(real), quote });
+    accepted.push({ finding: f, mode: verified ? 'quote_verified' : 'url_only', sourceUrl: real, domain: domainOf(real), quote, snippetCited: verified, basis: verified ? 'search_snippet' : 'url_only' });
   }
   return { accepted, rejected };
 }
@@ -198,4 +203,30 @@ export function classifyComponent(modelValue: unknown, ...texts: (string | undef
   // sensor_with_link
   if (!hasLink && !assembly) return { component: 'unknown', note: 'labelled sensor-with-link, but the text mentions no link or rod, so this cannot be confirmed' };
   return { component: 'sensor_with_link', note: 'sensor assembly with a link or rod named in the text' };
+}
+
+
+// ------------------------------------------------------------------------------------------------ page-based verification
+/** Every piece of the quote (pieces are split at "...", each >= 12 characters) occurs in the page text. */
+export function passageOnPage(quote: string, pageText: string): boolean {
+  const page = norm(pageText);
+  const pieces = quote.split(/\.{3}|\u2026/).map(norm).filter((x) => x.length >= 4);   // short pieces (a price, a number) must be on the page too
+  return pieces.some((p) => p.length >= 12) && pieces.every((p) => page.includes(p));
+}
+/** A short stretch of the page text around the quote, stored with the evidence so the exact supporting passage can be inspected later. */
+export function passageAround(quote: string, pageText: string, max = 400): string | null {
+  const first = quote.split(/\.{3}|\u2026/).map((x) => x.trim()).filter((x) => x.length >= 12)[0]; if (!first) return null;
+  const i = pageText.toLowerCase().indexOf(first.replace(/\s+/g, ' ').slice(0, 60).toLowerCase()); if (i < 0) return null;
+  return pageText.slice(Math.max(0, i - 60), Math.min(pageText.length, i + max - 60)).trim();
+}
+export function basisFor(c: { quote: string; snippetCited?: boolean }, page: PageResult | null | undefined): Basis {
+  if (page?.status === 'full_page') return passageOnPage(c.quote, page.text) ? 'full_page' : 'page_mismatch';
+  if (c.snippetCited) return 'search_snippet';
+  return page ? 'inaccessible' : 'url_only';
+}
+/** Component class decided by the quoted passage ONLY. A positive class (link_rod / sensor_with_link) additionally needs a passage that was verified on the real page. */
+export function classifyFromPassage(modelValue: unknown, quote: string, basis: Basis): { component: Component; note: string } {
+  const r = classifyComponent(modelValue, quote);
+  if ((r.component === 'link_rod' || r.component === 'sensor_with_link') && basis !== 'full_page') return { component: 'unknown', note: `passage not verified on the source page (${basis}); the class stays unknown` };
+  return r;
 }

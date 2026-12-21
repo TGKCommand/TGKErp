@@ -2,6 +2,7 @@
 // and a scripted stand-in for the Anthropic API. Nothing here talks to the internet.
 import { spawn } from 'node:child_process';
 import type { Db, EngineConfig, RpcResult } from '../../../functions/pi-research/types.ts';
+import type { PageFetch, PageResult } from '../../../functions/pi-research/pagefetch.ts';
 
 const DB = process.env.PI_TEST_DB ?? 'pi_test_engine';
 export const KEY = 'sk-ant-TESTKEY-0123456789';
@@ -31,7 +32,9 @@ export const db: Db = {
 
 // ---- Anthropic stand-in
 export interface Req { body: any }
+const CITED = new Map<string, string>();   // url -> text the scripted search tool cited for it; the default page stand-in serves exactly that text
 export function ok(o: { results?: { url: string; title: string }[]; text?: string; citations?: { url: string; cited_text: string; title?: string }[]; searches?: number; stop?: string; error?: string } = {}): Response {
+  for (const c of o.citations ?? []) { const k = keyOf(c.url); CITED.set(k, ((CITED.get(k) ?? '') + ' ' + c.cited_text).trim()); }
   const content: any[] = [];
   for (let i = 0; i < (o.searches ?? 1); i++) content.push({ type: 'server_tool_use', id: 'srv' + i, name: 'web_search', input: { query: 'q' } });
   if (o.error) content.push({ type: 'web_search_tool_result', tool_use_id: 'srv0', content: { type: 'web_search_tool_result_error', error_code: o.error } });
@@ -47,8 +50,17 @@ export function scripted(route: (r: Req, n: number) => Response | Promise<Respon
   return { fetchFn, calls };
 }
 export const findingsText = (findings: unknown[]) => 'Here is what I found.\n```json\n' + JSON.stringify({ findings }) + '\n```';
+/** Page-fetch stand-ins. `pages` maps a URL (without scheme/www) to the page text; unknown URLs are inaccessible, exactly like a site that refuses a bot. */
+export const keyOf = (u: string) => u.toLowerCase().replace(/^https?:\/\/(www\.)?/, '').replace(/[?#].*$/, '').replace(/\/+$/, '');
+export const page = (text: string, title: string | null = 'Test page', url = 'https://example.test/'): PageResult => ({ status: 'full_page', reason: null, http_status: 200, final_url: url, title, text, retrieved_at: new Date().toISOString() });
+export const refused = (url: string, reason = 'the site refused automated access (not bypassed)', http = 403): PageResult => ({ status: 'inaccessible', reason, http_status: http, final_url: url, title: null, text: '', retrieved_at: new Date().toISOString() });
+export function pages(map: Record<string, string | PageResult>): PageFetch & { calls: string[] } {
+  const calls: string[] = [];
+  const f = (async (url: string) => { calls.push(url); const v = map[keyOf(url)]; return v == null ? refused(url) : typeof v === 'string' ? page(v, 'Test page', url) : v; }) as PageFetch & { calls: string[] };
+  f.calls = calls; return f;
+}
 export function cfg(fetchFn: typeof fetch, o: Partial<EngineConfig> = {}): EngineConfig {
-  return { apiKey: KEY, model: 'test-model', anthropicUrl: 'http://fake.invalid/v1/messages', fetchFn, worker: 'w-' + Math.random().toString(36).slice(2, 7), rateLimitPerMinute: 1000,
+  return { apiKey: KEY, pageFetch: (async (url: string) => { const t = CITED.get(keyOf(url)); return t ? page(t, 'Test page', url) : refused(url); }) as PageFetch, model: 'test-model', anthropicUrl: 'http://fake.invalid/v1/messages', fetchFn, worker: 'w-' + Math.random().toString(36).slice(2, 7), rateLimitPerMinute: 1000,
            stepTimeoutMs: 5000, leaseSeconds: 60, maxSearchRounds: 4, maxSearchUses: 5, now: () => Date.now(), ...o };
 }
 

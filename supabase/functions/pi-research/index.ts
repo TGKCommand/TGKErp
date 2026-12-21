@@ -6,6 +6,7 @@
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import { tick as runTick } from './engine.ts';
 import type { Db, EngineConfig } from './types.ts';
+import { makePageFetch } from './pagefetch.ts';
 
 const env = (k: string) => Deno.env.get(k) ?? '';
 const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json' } });
@@ -37,7 +38,7 @@ Deno.serve(async (req) => {
   const keyName = env('PI_ANTHROPIC_SECRET_NAME') || 'ANTHROPIC_API_KEY';
   const cfg: EngineConfig = {
     apiKey: env(keyName) || null, model: env('PI_MODEL') || 'claude-sonnet-4-6', anthropicUrl: env('PI_ANTHROPIC_URL') || 'https://api.anthropic.com/v1/messages',
-    fetchFn: fetch, worker: `${who}-${crypto.randomUUID().slice(0, 8)}`, rateLimitPerMinute: Number(env('PI_RATE_PER_MIN')) || 20,
+    fetchFn: fetch, pageFetch: makePageFetch(fetch), worker: `${who}-${crypto.randomUUID().slice(0, 8)}`, rateLimitPerMinute: Number(env('PI_RATE_PER_MIN')) || 20,
     stepTimeoutMs: 100_000, leaseSeconds: 150, maxSearchRounds: 4, maxSearchUses: 5, now: () => Date.now(),
   };
   const summary = await runTick(db, cfg, 110_000);

@@ -2,8 +2,9 @@
 // crash between "wrote data" and "reported completion" never leaves duplicates.
 import type { ClaimedStep, Db, EngineConfig, Outcome, StepResult } from './types.ts';
 import { StepError, StepDefer } from './types.ts';
-import { alnum, checkFindings, classifyComponent, headlightFields, UNKNOWN_COMPONENT_CAP, classify, confidenceFor, evidenceTypeFor, httpToStepError, numberInQuote, parseFindings, runWebSearch, URL_ONLY_CAP } from './anthropic.ts';
-import type { SearchState } from './anthropic.ts';
+import { alnum, basisFor, checkFindings, classifyFromPassage, headlightFields, passageAround, urlKey, UNKNOWN_COMPONENT_CAP, classify, confidenceFor, evidenceTypeFor, httpToStepError, numberInQuote, parseFindings, runWebSearch, URL_ONLY_CAP } from './anthropic.ts';
+import type { Checked, SearchState } from './anthropic.ts';
+import { isHeadlightText } from './anthropic.ts';
 import { categoryFor, SYSTEM_PROMPT } from './categories.ts';
 import type { VehicleQuery } from './categories.ts';
 import { candidatePairs, compareParts } from './crossref.ts';
@@ -12,6 +13,9 @@ import { priceFromQuote, similarity } from './competitor.ts';
 import { evaluate } from './opportunity.ts';
 import type { OppInputs } from './opportunity.ts';
 import { isTgkOwned } from './exclusions.ts';
+import { assessApplicability } from './applicability.ts';
+import type { Target } from './applicability.ts';
+import type { PageResult } from './pagefetch.ts';
 
 export interface Ctx { db: Db; cfg: EngineConfig; signal?: AbortSignal; categorySlug: () => Promise<string | null> }  // categorySlug comes from the claimed project
 
@@ -62,12 +66,40 @@ async function search(ctx: Ctx, c: ClaimedStep, prompt: string): Promise<SearchS
 
 function fail(outcome: Outcome, message: string, retryAfter = 0): never { throw new StepError(message, { retryable: true, outcome, retryAfterSeconds: retryAfter }); }
 
+
+// ------------------------------------------------------------------------------------------------ page verification
+const MAX_PAGES_PER_STEP = 10;
+const inaccessible = (url: string, reason: string): PageResult => ({ status: 'inaccessible', reason, http_status: null, final_url: url, title: null, text: '', retrieved_at: new Date().toISOString() });
+/** Fetch each cited page once and decide, per finding, whether its quote is really on the page. Only `full_page` becomes `quote_verified`; everything else stays unverified. */
+export async function verifyPages(ctx: Ctx, accepted: Checked[]) {
+  const cache = new Map<string, PageResult>();
+  for (const a of accepted) {
+    const key = urlKey(a.sourceUrl);
+    let page = cache.get(key);
+    if (!page) {
+      page = cache.size >= MAX_PAGES_PER_STEP ? inaccessible(a.sourceUrl, 'page budget for this step was used up; not fetched')
+           : ctx.signal?.aborted ? inaccessible(a.sourceUrl, 'step time ran out; not fetched') : await ctx.cfg.pageFetch(a.sourceUrl, ctx.signal);
+      cache.set(key, page);
+    }
+    a.page = page; a.basis = basisFor(a, page); a.mode = a.basis === 'full_page' ? 'quote_verified' : 'url_only';
+  }
+  const basisCounts: Record<string, number> = {}; for (const a of accepted) basisCounts[a.basis!] = (basisCounts[a.basis!] ?? 0) + 1;
+  return { basisCounts, pages: [...cache.entries()].map(([k, p]) => ({ url: p.final_url, status: p.status, http_status: p.http_status, reason: p.reason, title: p.title })).slice(0, 20) };
+}
+/** What goes into evidence.extracted so every finding can be traced to the page, the retrieval time and the passage. */
+function provenance(a: Checked, extra: Record<string, unknown> = {}) {
+  return { basis: a.basis, page_title: a.page?.title ?? null, page_http_status: a.page?.http_status ?? null, fetch_reason: a.page?.reason ?? null, retrieved_at: a.page?.retrieved_at ?? null,
+           passage: a.basis === 'full_page' && a.page ? passageAround(a.quote, a.page.text) : null, ...extra };
+}
+const detail = (r: { finding: any; reason: string }[]) => r.slice(0, 40).map((x) => ({ reason: x.reason, source_url: x.finding?.source_url ?? null, part_number: x.finding?.part_number ?? null, name: x.finding?.name ?? null, quote: typeof x.finding?.quote === 'string' ? x.finding.quote.slice(0, 200) : null }));
+const targetOf = (v: VehicleQuery | undefined): Target | null => v?.model ? { make: v.make, model: v.model, chassis_code: v.chassis_code ?? null, year_from: v.year_from ?? null, year_to: v.year_to ?? null } : null;
+
 // ------------------------------------------------------------------------------------------------ OEM / part search
 async function oemSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   const inp = c.step.input; const slug = await ctx.categorySlug(); const cfg = categoryFor(slug);
   const v: VehicleQuery = inp.vehicle;
   const st = await search(ctx, c, cfg.oemPrompt(v, inp.numbers ?? []));
-  const res = await ingestPartFindings(ctx, c, st, { vehicleId: inp.vehicle_id, topic: 'oem_links' });
+  const res = await ingestPartFindings(ctx, c, st, { vehicleId: inp.vehicle_id, topic: 'oem_links', target: targetOf(v) });
   await call(ctx.db, 'pi_record_coverage', { vehicle_id: inp.vehicle_id, topic: 'oem_links', outcome: res.outcome, project_id: c.project.id });
   if (res.outcome === 'search_failed') fail('search_failed', 'the search did not run or returned an error: ' + st.errors.join(','));
   if (res.outcome === 'source_unavailable') fail('source_unavailable', 'the search service was unavailable: ' + st.errors.join(','), 120);
@@ -86,23 +118,25 @@ async function refreshLookup(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   return { outcome: res.outcome, output: res.summary };
 }
 
-async function ingestPartFindings(ctx: Ctx, c: ClaimedStep, st: SearchState, o: { vehicleId: string | null; topic: string | null }) {
+async function ingestPartFindings(ctx: Ctx, c: ClaimedStep, st: SearchState, o: { vehicleId: string | null; topic: string | null; target?: Target | null }) {
   const cfg = categoryFor(await ctx.categorySlug());
   const parsed = parseFindings(st.text);
   if (parsed === null && st.results.length > 0) throw new StepError('the model did not return findings in the required json format', { retryable: true });
   const { accepted, rejected } = checkFindings(parsed ?? [], st);
+  const pv = await verifyPages(ctx, accepted);
+  const appl = { confirmed: 0, family_only: 0, ambiguous: 0 };
   const log = (reason: string, f: any) => rejected.push({ finding: f, reason });
   let conflicts = 0, unverified = 0, ingested = 0, droppedSpecs = 0, sensorWithLink = 0, unknownComponent = 0; const partIds: string[] = [];
   for (const a of accepted) {
     const f = a.finding;
     if (cfg.functionField && !cfg.functionField.allowed.includes(String(f[cfg.functionField.field]))) { log(`wrong function "${f[cfg.functionField.field]}" - only ${cfg.functionField.allowed.join('/')} accepted`, f); continue; }
     const title = st.results.find((r) => r.url === a.sourceUrl)?.title ?? '';
-    const lamp = cfg.functionField ? headlightFields(st, a.sourceUrl, a.quote) : [];
+    const lamp = cfg.functionField ? [...headlightFields(st, a.sourceUrl, a.quote), ...(isHeadlightText(a.page?.title) ? ['fetched page title'] : [])] : [];
     if (lamp.length) { log(`headlight / lighting leveling page (${lamp.join(', ')}), not a ride-height link`, f); continue; }
     // component class: required for the lowering-link category. sensor_only is rejected; unknown stays unverified.
     let component: string | null = null;
     if (cfg.functionField) {
-      const cc = classifyComponent(f.component, a.quote, title, a.sourceUrl, ...st.citations.filter((x) => x.url === a.sourceUrl).map((x) => x.title));
+      const cc = classifyFromPassage(f.component, a.quote, a.basis!);   // the quoted passage alone decides; titles and URLs are only used to reject lighting pages
       if (cc.component === 'sensor_only') { log(`sensor only - not a lowering-link application (${cc.note})`, f); continue; }
       component = cc.component;
       if (component === 'sensor_with_link') sensorWithLink++;
@@ -123,14 +157,16 @@ async function ingestPartFindings(ctx: Ctx, c: ClaimedStep, st: SearchState, o: 
       if (k.numeric) { const n = Number(val); if (Number.isFinite(n) && numberInQuote(n, a.quote)) specs.push({ key: k.key, num: n, text: null, unit: k.unit }); else droppedSpecs++; }
       else if (alnum(String(val)).length >= 2 && alnum(a.quote).includes(alnum(String(val)))) specs.push({ key: k.key, num: null, text: String(val), unit: null }); else droppedSpecs++;
     }
+    const fit = o.target ? assessApplicability(a.page?.text, number, o.target, { fullPage: a.basis === 'full_page' }) : null;
+    if (fit) appl[fit.level]++;
     const claim = `${number}${f.position ? ' (' + String(f.position) + ')' : ''}: ` + (specs.length ? specs.map((s) => `${s.key}=${s.num ?? s.text}`).join(', ') : 'listed in source');
-    const ev = await call(ctx.db, 'pi_ingest_evidence', { source_id: src.id, project_id: c.project.id, evidence_type: etype, claim, quote: a.quote, confidence: conf, extracted: { specs, position: f.position ?? null, mode: a.mode, component } });
+    const ev = await call(ctx.db, 'pi_ingest_evidence', { source_id: src.id, project_id: c.project.id, evidence_type: etype, claim, quote: a.quote, confidence: conf, extracted: { specs, position: f.position ?? null, mode: a.mode, component, ...provenance(a, fit ? { applicability: fit.level, applicability_reason: fit.reason, applicability_passage: fit.passage } : {}) } });
     const supersede = a.mode === 'quote_verified' && f.superseded_by && alnum(a.quote).includes(alnum(String(f.superseded_by)));
     const part = await call(ctx.db, 'pi_ingest_part', { number, kind: f.part_kind, manufacturer: f.manufacturer ?? null, manufacturer_kind: f.part_kind, project_id: c.project.id,
                                                        ...(supersede ? { superseded_by_number: f.superseded_by, supersession_evidence_id: ev.id } : {}) });
     if (part.supersession_conflict) conflicts++;
     if (!isUnknown) partIds.push(part.id);                         // unknown parts are not cross-referenced
-    if (o.vehicleId) await call(ctx.db, 'pi_ingest_vehicle_part', { vehicle_id: o.vehicleId, part_number_id: part.id, position: normPosition(f.position), evidence_id: ev.id, component });
+    if (o.vehicleId) await call(ctx.db, 'pi_ingest_vehicle_part', { vehicle_id: o.vehicleId, part_number_id: part.id, position: normPosition(f.position), evidence_id: ev.id, component, applicability: fit?.level ?? 'ambiguous' });
     for (const s of specs) {
       const r = await call(ctx.db, 'pi_ingest_spec', { part_number_id: part.id, spec_key: s.key, value_num: s.num, value_text: s.text, unit: s.unit, evidence_id: ev.id, project_id: c.project.id });
       if (r.conflict) conflicts++;
@@ -139,7 +175,7 @@ async function ingestPartFindings(ctx: Ctx, c: ClaimedStep, st: SearchState, o: 
     ingested++;
   }
   const outcome = classify({ searches: st.searches, resultCount: st.results.length, errors: st.errors, accepted: ingested, rejected: rejected.length, conflicts, unverified });
-  const summary = { outcome, searches: st.searches, results: st.results.length, search_errors: st.errors, accepted: ingested, rejected: rejected.map((r) => r.reason), dropped_specs: droppedSpecs, conflicts, unverified, sensor_with_link: sensorWithLink, unknown_component: unknownComponent, url_only_confidence_cap: URL_ONLY_CAP };
+  const summary = { outcome, searches: st.searches, results: st.results.length, search_errors: st.errors, accepted: ingested, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), evidence_basis: pv.basisCounts, pages_checked: pv.pages, applicability: appl, dropped_specs: droppedSpecs, conflicts, unverified, sensor_with_link: sensorWithLink, unknown_component: unknownComponent, url_only_confidence_cap: URL_ONLY_CAP };
   return { outcome, summary, partIds: [...new Set(partIds)].slice(0, 40) };
 }
 const sourceType = (etype: string, kind: unknown) => etype === 'manufacturer' ? 'manufacturer' : etype === 'oem_doc' ? 'oem_doc' : ['retailer', 'forum', 'spec_database'].includes(String(kind)) ? String(kind) : 'other';
@@ -151,32 +187,44 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   const parsed = parseFindings(st.text);
   const noStructure = parsed === null && st.results.length > 0;          // searched, but no usable json: never read as "no competitors"
   const { accepted, rejected } = checkFindings(parsed ?? [], st);
-  const ids: { id: string; dims: Record<string, any> }[] = []; let unverified = 0, droppedPrices = 0, ingested = 0, priceChanges = 0, excludedTgk = 0;
+  const pv = await verifyPages(ctx, accepted);
+  const target = targetOf(inp.vehicle);
+  const ids: { id: string; dims: Record<string, any> }[] = []; let unverified = 0, droppedPrices = 0, ingested = 0, priceChanges = 0, excludedTgk = 0, linked = 0;
+  const classes: Record<string, number> = { link_rod: 0, sensor_with_link: 0, unknown: 0 };
   for (const a of accepted) {
-    const f = a.finding; const verified = a.mode === 'quote_verified';
+    const f = a.finding; const verified = a.basis === 'full_page';
     if (cfg.functionField && f.link_function && f.link_function !== 'ride_height_sensor') { rejected.push({ finding: f, reason: 'not a ride-height sensor link' }); continue; }
     if (isTgkOwned({ name: f.name, manufacturer: f.manufacturer, part_number: f.part_number, url: f.source_url, sourceUrl: a.sourceUrl })) { rejected.push({ finding: f, reason: 'TGK-owned product or storefront - not a competitor' }); excludedTgk++; continue; }
+    let component: string | null = null;
     if (cfg.functionField) {
-      const lamp = headlightFields(st, a.sourceUrl, a.quote);
+      const lamp = [...headlightFields(st, a.sourceUrl, a.quote), ...(isHeadlightText(a.page?.title) ? ['fetched page title'] : [])];
       if (lamp.length) { rejected.push({ finding: f, reason: `headlight / lighting leveling product (${lamp.join(', ')}), not a ride-height link` }); continue; }
-      const cc = classifyComponent(f.component, a.quote, String(f.name ?? ''), a.sourceUrl, st.results.find((r) => r.url === a.sourceUrl)?.title);
-      if (cc.component !== 'link_rod') { rejected.push({ finding: f, reason: `not a genuine lowering link (${cc.component}: ${cc.note}) - not counted as a competitor` }); continue; }
+      const cc = classifyFromPassage(f.component, a.quote, a.basis!);
+      if (cc.component === 'sensor_only') { rejected.push({ finding: f, reason: `sensor only, not a lowering link (${cc.note})` }); continue; }
+      component = cc.component; classes[component] = (classes[component] ?? 0) + 1;
     }
     if (!f.name) { rejected.push({ finding: f, reason: 'no product name' }); continue; }
+    // Only a verified genuine link counts as a competitor. A sensor assembly, or a product whose class cannot be proven, is recorded for traceability but is restricted: no price, no dimensions, no fitment link.
+    const genuine = component === 'link_rod' || !cfg.functionField;
     const trusted: string | null = await call(ctx.db, 'pi_trusted_domain', { domain: a.domain });
     const etype = evidenceTypeFor(a.mode, trusted, 'retailer');
-    const src = await call(ctx.db, 'pi_ingest_source', { url: a.sourceUrl, source_type: sourceType(etype, 'retailer') });
-    const ev = await call(ctx.db, 'pi_ingest_evidence', { source_id: src.id, project_id: c.project.id, evidence_type: etype, claim: `competitor listing: ${f.name}`, quote: a.quote, confidence: confidenceFor(a.mode, etype, f.confidence) });
-    const price = verified ? priceFromQuote(f.price, a.quote) : null;
+    const fit = target && genuine ? assessApplicability(a.page?.text, f.part_number ?? null, target, { fullPage: verified }) : null;
+    const src = await call(ctx.db, 'pi_ingest_source', { url: a.sourceUrl, title: a.page?.title ?? undefined, http_status: a.page?.http_status ?? undefined, source_type: sourceType(etype, 'retailer') });
+    const conf = Math.min(confidenceFor(a.mode, etype, f.confidence), genuine ? 100 : UNKNOWN_COMPONENT_CAP);
+    const ev = await call(ctx.db, 'pi_ingest_evidence', { source_id: src.id, project_id: c.project.id, evidence_type: etype, claim: `competitor listing: ${f.name}`, quote: a.quote, confidence: conf,
+      extracted: { mode: a.mode, component, ...provenance(a, fit ? { applicability: fit.level, applicability_reason: fit.reason, applicability_passage: fit.passage } : { applicability: 'ambiguous', applicability_reason: 'not a verified lowering link, so fitment is not assessed' }) } });
+    const price = verified && genuine ? priceFromQuote(f.price, a.quote) : null;
     if (f.price != null && price == null) droppedPrices++;
     const dims: Record<string, any> = {};
-    if (verified) for (const [k, val] of Object.entries(f.dimensions ?? {})) { if (typeof val === 'number' && numberInQuote(val, a.quote)) dims[k] = val; else if (typeof val === 'string' && alnum(a.quote).includes(alnum(val))) dims[k] = val; }
+    if (verified && genuine) for (const [k, val] of Object.entries(f.dimensions ?? {})) { if (typeof val === 'number' && numberInQuote(val, a.quote)) dims[k] = val; else if (typeof val === 'string' && alnum(a.quote).includes(alnum(val))) dims[k] = val; }
     const comp = await call(ctx.db, 'pi_ingest_competitor', { name: String(f.name), manufacturer: f.manufacturer ?? null, part_number: f.part_number ?? null, url: a.sourceUrl, price, currency: f.currency ?? 'USD',
-      claimed_fitment: verified ? f.claimed_fitment ?? null : null, adjustability: verified ? f.adjustability ?? null : null, materials: verified ? f.materials ?? null : null, dimensions: dims,
-      source_id: src.id, project_id: c.project.id, vehicle_ids: verified && f.fits_vehicle === true ? [inp.vehicle_id] : [] });
+      claimed_fitment: verified && genuine ? f.claimed_fitment ?? null : null, adjustability: verified && genuine ? f.adjustability ?? null : null, materials: verified && genuine ? f.materials ?? null : null, dimensions: dims,
+      source_id: src.id, project_id: c.project.id, component, applicability: fit?.level ?? 'ambiguous', evidence_id: ev.id, basis: a.basis,
+      vehicle_ids: verified && genuine && fit?.level === 'confirmed' ? [inp.vehicle_id] : [] });
+    if (verified && genuine && fit?.level === 'confirmed') linked++;
     if (comp.price_changed) priceChanges++;
-    ids.push({ id: comp.id, dims }); ingested++; if (!verified) unverified++;
-    void ev;
+    if (genuine) ids.push({ id: comp.id, dims });
+    ingested++; if (!verified || !genuine) unverified++;
   }
   for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) {
     const s = similarity(ids[i], ids[j]);
@@ -186,7 +234,7 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   await call(ctx.db, 'pi_record_coverage', { vehicle_id: inp.vehicle_id, topic: 'competitors', outcome, project_id: c.project.id });
   if (outcome === 'search_failed') fail('search_failed', 'competitor search failed: ' + st.errors.join(','));
   if (outcome === 'source_unavailable') fail('source_unavailable', 'search service unavailable', 120);
-  return { outcome, output: { outcome, competitors: ingested, excluded_tgk: excludedTgk, price_changes: priceChanges, dropped_prices: droppedPrices, rejected: rejected.map((r) => r.reason), search_errors: st.errors } };
+  return { outcome, output: { outcome, competitors: ingested, linked_to_target: linked, components: classes, evidence_basis: pv.basisCounts, pages_checked: pv.pages, excluded_tgk: excludedTgk, price_changes: priceChanges, dropped_prices: droppedPrices, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), search_errors: st.errors } };
 }
 
 // ------------------------------------------------------------------------------------------------ cross-reference
@@ -212,7 +260,10 @@ async function crossref(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
 // ------------------------------------------------------------------------------------------------ opportunity
 async function opportunity(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   const cfgSlug = await ctx.categorySlug();
-  const inputs: OppInputs = await call(ctx.db, 'pi_opportunity_inputs', { suspension_system: c.project.input?.suspension_system ?? null });
+  // Scoped to the target vehicle of THIS project: another project's vehicles, parts and competitors are never read. Without a target vehicle nothing can be scored.
+  const vid: string | null = c.step.input?.vehicle_id ?? null;
+  if (!vid) return { outcome: 'unverified', output: { requirements: null, groups: 0, stored_opportunities: 0, scores_generated: 0, withheld_groups: 0, blocked: [], global_missing: ['no target vehicle for this project'], note: 'opportunity step has no vehicle_id; nothing scored' } };
+  const inputs: OppInputs = await call(ctx.db, 'pi_opportunity_inputs', { vehicle_id: vid });
   const user = c.project.input?.user ?? {};
   const ev = evaluate(inputs, { referencePrice: user.reference_price ?? null, complexity: user.complexity ?? null, population: user.population ?? null });
   const vname = new Map(inputs.vehicles.map((v) => [v.id, `${v.make} ${v.model}${v.chassis_code ? ' ' + v.chassis_code : ''}`]));
