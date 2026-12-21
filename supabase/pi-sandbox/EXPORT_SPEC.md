@@ -1,5 +1,14 @@
 # Legacy data export / import (corrected, Phase 10)
 
+## Preferred method: SQL Editor (no password, key or token)
+
+1. Production Dashboard > SQL Editor > New query. Paste `export_legacy_sql_editor.sql` (one read-only SELECT) and Run.
+2. Copy the single result cell `export` (or use "Download CSV"; both formats are accepted).
+3. Save it as `workspace_export.json` (or `.csv`) in a folder outside the repo, e.g. `~/tgk_exports`.
+4. Run `import_legacy_sandbox.sh <file>`; `parse_export.mjs` validates that exactly the four rows, full JSON and updated_at are present.
+`export_legacy.sh` (psql, needs the database password) remains as an alternative and is no longer required.
+
+
 Production table `workspace` has columns **`id`, `data` (jsonb), `updated_at`** (not `key`/`value`). The four legacy rows are
 `tgk_llv_v1`, `tgk_skus_v1`, `tgk_mapper_v2`, `tgk_mm_v1`. Nothing else is read, and no ERP table is needed.
 
