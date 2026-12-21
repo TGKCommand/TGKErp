@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Runs the pi_* migration against a throwaway database and executes the Stage 1 tests.
+# Usage: PGHOST=/tmp PGPORT=54329 PGUSER=pgtest supabase/tests/pi/run_tests.sh
+# NEVER point this at the live project: it creates and drops a database called pi_test.
+set -euo pipefail
+cd "$(dirname "$0")"
+MIG="../../migrations/20261221000000_pi_stage1_schema.sql"
+psql -qX -d postgres -c "drop database if exists pi_test" -c "create database pi_test"
+P="psql -qX -v ON_ERROR_STOP=1 -d pi_test"
+$P -f 00_supabase_stub.sql
+echo "--- migration, first run";  PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG"
+echo "--- migration, second run (must be harmless)"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG"
+echo "--- static check: migration only touches pi_ objects"
+if grep -n -i -E '^\s*(alter table|drop table|truncate|delete from|update|insert into|create table( if not exists)?)\s+("?public"?\.)?"?(parts|assemblies|sales|purchases|po_lines|bom_lines|boms|dealers|profiles|fit_[a-z_]+|workspace|inv_corrections|audit_log|tickets|team_members)\b' "$MIG"; then
+  echo "FAIL: migration writes to a non-pi table"; exit 1; fi
+echo "ok"
+echo "--- tests"; $P -f 10_schema_tests.sql 2>&1 | grep -E 'PASS|FAIL|ERROR|ALL SCHEMA' | sed 's/^psql:[^ ]* //'
+echo "--- commit-time behaviour (real transactions)"
+fail=0
+expect_fail() { if $P -c "$2" >/dev/null 2>&1; then echo "FAIL: $1 (committed)"; fail=1; else echo "PASS  $1"; fi; }
+expect_ok()   { if $P -c "$2" >/dev/null 2>&1; then echo "PASS  $1"; else echo "FAIL: $1 (rejected)"; fail=1; fi; }
+expect_fail "commit rejected: cross-reference with no evidence" \
+ "begin; insert into pi_crossrefs (left_part_id,right_part_id,relation,confidence) values ('60000000-0000-0000-0000-000000000004','60000000-0000-0000-0000-000000000005','potential_interchange',50); commit;"
+expect_fail "commit rejected: verified application with no evidence" \
+ "begin; insert into pi_applications (product_id,vehicle_id,position,status) values ('20000000-0000-0000-0000-000000000002','30000000-0000-0000-0000-000000000001','rear','verified_manufacturer'); commit;"
+expect_ok "commit accepted: application and its evidence in one transaction" \
+ "begin; insert into pi_applications (id,product_id,vehicle_id,position,status) values ('71000000-0000-0000-0000-0000000000aa','20000000-0000-0000-0000-000000000002','30000000-0000-0000-0000-000000000001','rear','verified_manufacturer'); insert into pi_application_evidence values ('71000000-0000-0000-0000-0000000000aa','50000000-0000-0000-0000-000000000001','supports'); commit;"
+[ "$fail" = 0 ] && echo "ALL TESTS PASSED" || { echo "SOME TESTS FAILED"; exit 1; }
