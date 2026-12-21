@@ -1,0 +1,30 @@
+-- Staff hardening (migration 800): a profile with a NULL or blank role is not staff. Needs 10_schema_tests.sql to have run (t.* helpers, fixtures).
+do $$ declare nul uuid := '00000000-0000-0000-0000-0000000000d1'; blk uuid := '00000000-0000-0000-0000-0000000000d2';
+  adm uuid := '00000000-0000-0000-0000-0000000000a1'; wh uuid := '00000000-0000-0000-0000-0000000000b1'; su uuid := '00000000-0000-0000-0000-0000000000d3'; r boolean;
+begin
+  insert into auth.users values (nul, 'nullrole@t'), (blk, 'blank@t'), (su, 'super@t');
+  insert into profiles (id, email, role) values (nul, 'nullrole@t', null), (blk, 'blank@t', '   '), (su, 'super@t', 'super_user');
+  perform t.as_user(nul);
+  select pi_is_staff() into r; if r then raise exception 'TEST FAILED: NULL-role profile is staff'; end if; raise notice 'PASS  NULL-role profile is not staff';
+  perform t.count('select 1 from pi_products', 0, 'NULL-role user reads no products');
+  perform t.count('select 1 from pi_evidence', 0, 'NULL-role user reads no evidence');
+  perform t.count('select 1 from pi_vehicles', 0, 'NULL-role user reads no vehicles');
+  perform t.fails($q$select pi_start_research('{"title":"x","research_type":"vehicle","input":{"make":"Audi","model":"A8"}}'::jsonb)$q$, 'NULL-role user cannot start research', '42501');
+  perform t.as_super(); perform t.as_user(blk);
+  select pi_is_staff() into r; if r then raise exception 'TEST FAILED: blank-role profile is staff'; end if; raise notice 'PASS  blank-role profile is not staff';
+  perform t.count('select 1 from pi_products', 0, 'blank-role user reads no products');
+  perform t.as_super(); perform t.as_anon();
+  perform t.fails('select pi_is_staff()', 'anon cannot even call pi_is_staff', '42501');
+  perform t.fails('select 1 from pi_products', 'anon cannot read products', '42501');
+  perform t.as_super(); perform t.as_user(wh);
+  select pi_is_staff() into r; if not r then raise exception 'TEST FAILED: warehouse role lost staff access'; end if; raise notice 'PASS  a profile with a role is still staff';
+  if (select count(*) from pi_products) = 0 then raise exception 'TEST FAILED: staff cannot read products'; end if; raise notice 'PASS  staff still reads products';
+  perform t.fails($q$insert into pi_products (category_id,name,kind) values (t.cat('exhaust'),'x','other')$q$, 'staff still cannot write', '42501');
+  select pi_is_admin() into r; if r then raise exception 'TEST FAILED: staff is admin'; end if; raise notice 'PASS  staff is not admin';
+  perform t.as_super(); perform t.as_user(adm);
+  select pi_is_admin() and pi_is_staff() into r; if not r then raise exception 'TEST FAILED: admin is not staff'; end if; raise notice 'PASS  admin is admin and staff';
+  perform t.as_super(); perform t.as_user(su);
+  select pi_is_admin() and pi_is_staff() into r; if not r then raise exception 'TEST FAILED: super_user is not admin and staff'; end if; raise notice 'PASS  super_user is admin and staff';
+  perform t.as_super();
+  raise notice 'ALL STAFF-ROLE TESTS PASSED';
+end $$;
