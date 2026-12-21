@@ -6,4 +6,5 @@ end $$;
 create table if not exists workspace (id text primary key, data jsonb, updated_at timestamptz);
 alter table workspace enable row level security;           -- no policies: only the service role (which bypasses RLS) can read or write
 revoke all on workspace from anon, authenticated;
+grant select, insert, update on workspace to service_role;   -- minimum for the import script and importer functions (service role bypasses RLS but still needs table privileges)
 notify pgrst, 'reload schema';
