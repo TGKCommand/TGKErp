@@ -1,11 +1,11 @@
--- Parts Intelligence Phase 9A: evidence and classification preservation. Replaces TWO functions (no table or column changes), so it is additive and idempotent.
+-- Parts Intelligence Phase 9A: evidence and classification preservation. Replaces THREE functions (pi_ingest_vehicle_part, pi_ingest_competitor, pi_ingest_evidence; no table, column or index changes), so it is additive and idempotent.
 -- Why a migration: the merge rule lives inside these SQL functions; the engine cannot make the decision atomically from outside them.
 -- Rules after this migration, when a later run reports on a row that already exists:
 --   * a new 'unknown' classification never replaces an existing classification (the stronger one stays; its evidence pointer stays; the new observation remains as its own evidence row);
 --   * 'unknown' is never promoted by a merge (promotion needs a deliberate step);
 --   * two different positive classes still collapse to 'unknown' (a conflict);
 --   * competitor rows keep their fetched-page evidence and basis when a later run only has weaker evidence.
--- Nothing is deleted or rewritten: evidence rows are never touched here.
+-- Nothing is deleted. Evidence of a different verification class is stored as its own row instead of overwriting (see pi_ingest_evidence below).
 create or replace function pi_ingest_vehicle_part(p jsonb) returns jsonb language plpgsql as $$
 declare v_id uuid; v_old text; v_keep boolean := false; v_withheld boolean := false; v_pos text := coalesce(nullif(p->>'position', ''), 'unspecified');
         v_ev uuid := nullif(p->>'evidence_id', '')::uuid; v_comp text := nullif(p->>'component', '');
