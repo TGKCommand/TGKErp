@@ -295,8 +295,10 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
       ? { level: 'family_only' as const, reason: 'the page names the vehicle near the part number, but no verified fitment quotation confirms it', passage: byPage.passage } : byPage;
     const src = await call(ctx.db, 'pi_ingest_source', { url: a.sourceUrl, title: a.page?.title ?? undefined, http_status: a.page?.http_status ?? undefined, source_type: sourceType(etype, 'retailer') });
     const conf = Math.min(confidenceFor(a.mode, etype, f.confidence), genuine ? 100 : UNKNOWN_COMPONENT_CAP);
+    // the page this finding was read from, recorded before the evidence that cites it
+    const fetched = verified && pageText ? await call(ctx.db, 'pi_record_fetch', { step_id: c.step.id, url: a.sourceUrl, http_status: a.page?.http_status, page_text: pageText }) : null;
     const ev = await call(ctx.db, 'pi_ingest_evidence', { source_id: src.id, project_id: c.project.id, evidence_type: etype, claim: `competitor listing: ${f.name}`, quote: a.quote, confidence: conf,
-      extracted: { mode: a.mode, component, fields: { identity, fitment, price: priced }, ...provenance(a, fit ? { applicability: fit.level, applicability_reason: fit.reason, applicability_passage: fit.passage } : { applicability: 'ambiguous', applicability_reason: 'not a verified lowering link, so fitment is not assessed' }) } });
+      extracted: { mode: a.mode, component, ...(fetched ? { fetch_id: fetched.id } : {}), fields: { identity, fitment, price: priced }, ...provenance(a, fit ? { applicability: fit.level, applicability_reason: fit.reason, applicability_passage: fit.passage } : { applicability: 'ambiguous', applicability_reason: 'not a verified lowering link, so fitment is not assessed' }) } });
     const price = known && genuine && priced.status === 'verified' ? priced.amount : null;
     fields.push({ url: a.sourceUrl, name: String(f.name), component, identity, fitment, price: priced, price_stored: price != null });
     if (f.price != null && price == null) droppedPrices++;
@@ -304,7 +306,7 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
     if (verified && genuine) for (const [k, val] of Object.entries(f.dimensions ?? {})) { if (typeof val === 'number' && numberInQuote(val, a.quote)) dims[k] = val; else if (typeof val === 'string' && alnum(a.quote).includes(alnum(val))) dims[k] = val; }
     const comp = await call(ctx.db, 'pi_ingest_competitor', { name: String(f.name), manufacturer: f.manufacturer ?? null, part_number: f.part_number ?? null, url: a.sourceUrl, price, currency: price != null ? priced.currency : null,
       claimed_fitment: known && genuine && fitment.status === 'verified' ? fitment.quote : null, adjustability: verified && genuine ? f.adjustability ?? null : null, materials: verified && genuine ? f.materials ?? null : null, dimensions: dims,
-      source_id: src.id, project_id: c.project.id, component: known || component == null ? component : 'unknown', applicability: fit?.level ?? 'ambiguous', evidence_id: ev.id, basis: a.basis,
+      source_id: src.id, project_id: c.project.id, job_id: c.job.id, component: known || component == null ? component : 'unknown', applicability: fit?.level ?? 'ambiguous', evidence_id: ev.id, basis: a.basis,
       vehicle_ids: known && genuine && fit?.level === 'confirmed' ? [inp.vehicle_id] : [] });
     if (comp.held) {   // possibly a protected record under another listing: nothing was saved, an administrator decides
       rejected.push({ finding: f, reason: 'held for review: may be a protected product' }); continue;

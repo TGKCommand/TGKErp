@@ -2,7 +2,16 @@
 -- PROTECTED = a record with a dispute or a fit lock (now or in the past). DISPUTED = an unreviewed dispute. FIT HELD = an unreleased fit lock.
 -- Limit: the table owner or a superuser can still disable triggers. A holder of the service-role key can act as the research engine.
 -- No existing row in any competitor, evidence, price-history or correction table is rewritten.
--- STATUS 2026-12-22: tested locally; NOT yet applied to any hosted database.
+-- STATUS: NOT APPROVED, NOT APPLIED to any hosted database.
+-- Safe replacement order: create -> register existing records -> add new triggers -> check -> only then drop the old ones.
+-- TRUST BOUNDARY: a holder of the service-role key (or whoever can deploy the research function) can write page fetches and
+-- evidence that look genuine. The database proves internal consistency, not that a page on the internet said it.
+
+do $$ begin   -- preflight: fail before anything changes
+  if to_regclass('public.pi_competitor_disputes') is null or to_regclass('public.pi_competitor_fit_locks') is null or to_regprocedure('public.pi_append_only()') is null then
+    raise exception 'PI_MIGRATE: migrations 20261222003000 and 004000 must be applied first'; end if;
+  if exists (select 1 from pi_jobs where status in ('queued', 'running')) then raise exception 'PI_MIGRATE: research jobs are queued or running'; end if;
+end $$;
 
 ------------------------------------------------------------------ small helpers
 create or replace function pi_is_app() returns boolean language sql stable as
@@ -30,8 +39,15 @@ create or replace function pi_maker_key(t text) returns text language sql immuta
 create or replace function pi_name_tokens(name text, maker text) returns text[] language sql immutable as $$
   select coalesce(array_agg(distinct w order by w), '{}') from (
     select case when length(x) > 3 then regexp_replace(x, 's$', '') else x end w from regexp_split_to_table(lower(coalesce(name, '')), '[^a-z0-9]+') x) s
-   where w <> '' and w not in ('air', 'suspension', 'lowering', 'lower', 'lift', 'link', 'linkage', 'kit', 'adjustable', 'ride', 'height', 'level', 'sensor', 'rod', 'arm', 'for', 'with', 'w', 'the', 'and', 'a', 'of', 'to', 'up', 'set', 'quattro', 'fully')
+   where w <> '' and w not in ('air', 'suspension', 'lowering', 'lower', 'lift', 'link', 'linkage', 'kit', 'adjustable', 'ride', 'height', 'level', 'sensor', 'rod', 'arm', 'for', 'with', 'w', 'the', 'audi', 'porsche', 'bmw', 'vw', 'volkswagen', 'mercedes', 'and', 'a', 'of', 'to', 'up', 'set', 'quattro', 'fully')
      and w <> all (select regexp_replace(m, 's$', '') from regexp_split_to_table(lower(coalesce(maker, '')), '[^a-z0-9]+') m) $$;
+
+create or replace function pi_is_link_product(t text) returns boolean language sql immutable as $$
+  select lower(coalesce(t, '')) ~ '\m(links?|linkages?|(lowering|lift|drop) kits?|coupling rods?|(level|leveling|levelling|sensor) (rods?|arms?))\M' $$;
+create or replace function pi_flat(t text) returns text language sql immutable as $$
+  select ' ' || btrim(regexp_replace(lower(coalesce(t, '')), '[^a-z0-9]+', ' ', 'g')) || ' ' $$;
+create or replace function pi_evidence_hash(src uuid, etype text, claim text, quote text, extracted jsonb) returns text language sql immutable as $$
+  select md5(jsonb_build_array(src, etype, claim, quote, extracted)::text) $$;
 
 ------------------------------------------------------------------ registries (append-only; app roles cannot write them)
 create table if not exists pi_competitor_identities (
@@ -44,13 +60,23 @@ create table if not exists pi_competitor_protected_evidence (
   competitor_product_id uuid not null references pi_competitor_products(id) on delete restrict,
   evidence_id uuid not null references pi_evidence(id) on delete restrict,
   created_at timestamptz not null default now(), primary key (competitor_product_id, evidence_id));
+create table if not exists pi_page_fetches (                   -- one row per page the research function says it read
+  id uuid primary key default gen_random_uuid(), job_id uuid not null, step_id uuid not null, project_id uuid not null,
+  url text not null, http_status int not null, page_text text not null, retrieved_at timestamptz not null default now());
 create table if not exists pi_engine_evidence (                -- written only when the research function inserts evidence
-  evidence_id uuid primary key references pi_evidence(id) on delete cascade, created_at timestamptz not null default now());
+  evidence_id uuid primary key references pi_evidence(id) on delete cascade, fetch_id uuid references pi_page_fetches(id) on delete restrict,
+  content_hash text not null, created_at timestamptz not null default now());
 create table if not exists pi_competitor_holds (
   id uuid primary key default gen_random_uuid(),
   matched_competitor_id uuid not null references pi_competitor_products(id) on delete restrict,
-  match_reason text not null, url_key text, name_key text not null, payload jsonb not null, created_at timestamptz not null default now(),
+  match_reason text not null, confidence text not null check (confidence in ('certain', 'probable', 'possible')),
+  url_key text not null, name_key text not null, original_url text, identity jsonb, evidence_id uuid references pi_evidence(id) on delete restrict,
+  job_id uuid, payload jsonb not null, created_at timestamptz not null default now(),
   unique (matched_competitor_id, url_key, name_key));
+create table if not exists pi_competitor_hold_sightings (      -- every time a held listing is seen again
+  id bigint generated always as identity primary key, hold_id uuid not null references pi_competitor_holds(id) on delete restrict,
+  job_id uuid, evidence_id uuid references pi_evidence(id) on delete restrict, original_url text, identity jsonb, payload jsonb not null,
+  seen_at timestamptz not null default now());
 create table if not exists pi_competitor_hold_decisions (
   id uuid primary key default gen_random_uuid(),
   hold_id uuid not null unique references pi_competitor_holds(id) on delete restrict,
@@ -59,7 +85,7 @@ create table if not exists pi_competitor_hold_decisions (
 create table if not exists pi_competitor_reviewers (           -- who may approve. Only the database owner can add a name: it cannot be self-assigned.
   user_id uuid primary key, added_at timestamptz not null default now());
 create table if not exists pi_competitor_audit (
-  id bigint generated always as identity primary key, table_name text not null, action text not null, user_id uuid not null,
+  id bigint generated always as identity primary key, table_name text not null, action text not null, user_id uuid,
   old_row jsonb, new_row jsonb, created_at timestamptz not null default now());
 
 alter table pi_competitor_reviews add column if not exists evidence_snapshot jsonb;
@@ -78,25 +104,31 @@ alter table pi_competitor_price_history drop constraint if exists pi_history_cur
 alter table pi_competitor_price_history add constraint pi_history_currency_ck check (currency is not null and pi_valid_currency(currency));
 
 do $$ declare t text; begin
-  foreach t in array array['pi_competitor_identities', 'pi_competitor_protected_evidence', 'pi_engine_evidence', 'pi_competitor_holds', 'pi_competitor_hold_decisions', 'pi_competitor_reviewers', 'pi_competitor_audit'] loop
+  foreach t in array array['pi_competitor_identities', 'pi_competitor_protected_evidence', 'pi_engine_evidence', 'pi_competitor_holds', 'pi_competitor_hold_decisions', 'pi_competitor_reviewers', 'pi_competitor_audit', 'pi_page_fetches', 'pi_competitor_hold_sightings'] loop
     execute format('alter table %I enable row level security', t);
     execute format('revoke all on %I from public, anon, authenticated, service_role', t);
     execute format('grant select on %I to authenticated, service_role', t);
     execute format('drop policy if exists %I on %I', t || '_read', t);
     execute format('create policy %I on %I for select to authenticated using (pi_is_staff())', t || '_read', t);
   end loop;
-  foreach t in array array['pi_competitor_identities', 'pi_competitor_protected_evidence', 'pi_competitor_holds', 'pi_competitor_hold_decisions', 'pi_competitor_audit'] loop
-    execute format('drop trigger if exists %I on %I', t || '_append', t);
-    execute format('create trigger %I before update or delete on %I for each row execute function pi_append_only()', t || '_append', t);
-    execute format('drop trigger if exists %I on %I', t || '_no_truncate', t);
-    execute format('create trigger %I before truncate on %I for each statement execute function pi_append_only()', t || '_no_truncate', t);
+  foreach t in array array['pi_competitor_identities', 'pi_competitor_protected_evidence', 'pi_competitor_holds', 'pi_competitor_hold_decisions', 'pi_competitor_audit', 'pi_page_fetches', 'pi_competitor_hold_sightings'] loop
+    execute format('create or replace trigger %I before update or delete on %I for each row execute function pi_append_only()', t || '_append', t);
+    execute format('create or replace trigger %I before truncate on %I for each statement execute function pi_append_only()', t || '_no_truncate', t);
   end loop;
   -- no application role needs TRUNCATE on any research table
   for t in select tablename from pg_tables where schemaname = 'public' and tablename like 'pi\_%' loop
     execute format('revoke truncate on %I from anon, authenticated, service_role', t);
   end loop;
 end $$;
-grant insert on pi_competitor_holds to service_role;
+grant insert on pi_competitor_holds, pi_competitor_hold_sightings to service_role;
+
+create or replace view pi_competitor_hold_queue with (security_invoker = true) as
+  select h.id, h.matched_competitor_id, h.match_reason, h.confidence, h.original_url, h.identity, h.evidence_id, h.job_id, h.payload, h.created_at,
+         coalesce(d.decision, 'pending') as review_status, d.note as review_note, d.reviewer_id, d.created_at as reviewed_at,
+         (select count(*) from pi_competitor_hold_sightings s where s.hold_id = h.id) as sightings
+    from pi_competitor_holds h left join pi_competitor_hold_decisions d on d.hold_id = h.id;
+revoke all on pi_competitor_hold_queue from public, anon, authenticated, service_role;
+grant select on pi_competitor_hold_queue to authenticated, service_role;
 
 ------------------------------------------------------------------ state and matching
 create or replace function pi_is_protected(c uuid) returns boolean language sql stable as $$
@@ -105,25 +137,27 @@ create or replace function pi_fit_cap(c uuid) returns text language sql stable a
   select l.max_applicability from pi_competitor_fit_locks l where l.competitor_product_id = c and not exists (select 1 from pi_competitor_fit_releases r where r.lock_id = l.id) order by l.created_at limit 1 $$;
 
 -- Which protected record might this listing be? Never merges: a match only holds the listing for review.
-create or replace function pi_protected_match(p_url text, p_name text, p_pn text, p_maker text, p_self uuid default null, out competitor_id uuid, out reason text)
+-- Sharing a website or a maker is never enough on its own.
+create or replace function pi_protected_match(p_url text, p_name text, p_pn text, p_maker text, p_self uuid default null, out competitor_id uuid, out reason text, out confidence text)
 language plpgsql stable as $$
-declare r record; toks text[]; mine text[]; shared int; same_site boolean; same_maker boolean;
+declare r record; toks text[]; mine text[]; shared int; same_site boolean; same_maker boolean; pn text := pi_norm_pn(p_pn);
 begin
-  select i.competitor_product_id, 'known address' into competitor_id, reason from pi_competitor_identities i
+  select i.competitor_product_id into competitor_id from pi_competitor_identities i
    where i.kind = 'url' and i.value = pi_listing_url(p_url) and i.competitor_product_id is distinct from p_self limit 1;
-  if competitor_id is not null then return; end if;
-  select i.competitor_product_id, 'known part number' into competitor_id, reason from pi_competitor_identities i
-   where i.kind = 'part_number' and i.value = pi_norm_pn(p_pn) and i.competitor_product_id is distinct from p_self limit 1;
-  if competitor_id is not null then return; end if;
-  for r in select distinct i.competitor_product_id c from pi_competitor_identities i where i.competitor_product_id is distinct from p_self loop
+  if competitor_id is not null then reason := 'known address'; confidence := 'certain'; return; end if;
+  for r in select distinct i.competitor_product_id c from pi_competitor_identities i where i.competitor_product_id is distinct from p_self order by 1 loop
     same_site := exists (select 1 from pi_competitor_identities where competitor_product_id = r.c and kind = 'site' and value = pi_site(p_url));
     same_maker := exists (select 1 from pi_competitor_identities where competitor_product_id = r.c and kind = 'maker' and value = pi_maker_key(p_maker));
-    if not (same_site or same_maker) then continue; end if;
+    if pn ~ '[0-9]' and exists (select 1 from pi_competitor_identities where competitor_product_id = r.c and kind = 'part_number' and value = pn) then
+      if same_site or same_maker then competitor_id := r.c; reason := 'known part number, same ' || case when same_maker then 'maker' else 'site' end; confidence := 'certain'; return; end if;
+      if pi_is_link_product(p_name) then competitor_id := r.c; reason := 'known part number'; confidence := 'probable'; return; end if;
+    end if;
+    if not (same_site or same_maker) or not pi_is_link_product(p_name) then continue; end if;
     select coalesce(array_agg(value), '{}') into toks from pi_competitor_identities where competitor_product_id = r.c and kind = 'name';
     mine := pi_name_tokens(p_name, p_maker);
     select count(*) into shared from unnest(toks) t where t = any (mine);
-    if cardinality(toks) = 0 or cardinality(mine) = 0 or shared * 2 >= cardinality(toks) then
-      competitor_id := r.c; reason := case when same_site then 'same site, similar product' else 'same maker, similar product' end; return;
+    if cardinality(toks) = 0 or cardinality(mine) = 0 or (shared > 0 and shared * 2 >= cardinality(toks)) then
+      competitor_id := r.c; reason := case when same_site then 'same site, similar link product' else 'same maker, similar link product' end; confidence := 'possible'; return;
     end if;
   end loop;
 end $$;
@@ -137,6 +171,8 @@ begin
     select c, e.id from pi_evidence e
      where e.id = p.evidence_id
         or e.id in (select historical_evidence_id from pi_competitor_disputes where competitor_product_id = c)
+        or e.id in (select correction_evidence_id from pi_competitor_disputes where competitor_product_id = c
+                    union all select correction_evidence_id from pi_competitor_fit_locks where competitor_product_id = c)
         or e.id::text in (select n.extracted->'previous'->>'evidence_id' from pi_evidence n where n.extracted->>'correction_of' = c::text)
     on conflict do nothing;
   insert into pi_competitor_identities (competitor_product_id, kind, value)
@@ -167,7 +203,7 @@ declare disputed boolean; cap text; k text; tried jsonb := '{}'; n jsonb; o json
   frozen text[] := '{}';
 begin
   if tg_op = 'DELETE' then
-    if pi_is_protected(old.id) then raise exception 'PI_PROTECTED: a protected competitor record cannot be deleted'; end if;
+    if pi_is_protected(old.id) then raise log 'PI_REFUSED PI_PROTECTED role=% user=%', current_user, auth.uid(); raise exception 'PI_PROTECTED: a protected competitor record cannot be deleted'; end if;
     return old;
   end if;
   -- a positive type needs a verified identity on a fetched page (or an approved review)
@@ -178,7 +214,7 @@ begin
       ok := exists (select 1 from pi_competitor_reviews r join pi_competitor_disputes d on d.id = r.dispute_id where d.competitor_product_id = new.id and r.component = new.component);
     end if;
     if not ok then
-      if pi_is_app() then raise exception 'PI_IDENTITY: a type needs a verified product identity'; end if;
+      if pi_is_app() then raise log 'PI_REFUSED PI_IDENTITY role=% user=%', current_user, auth.uid(); raise exception 'PI_IDENTITY: a type needs a verified product identity'; end if;
       new.component := case when tg_op = 'INSERT' then 'unknown' else old.component end;
     end if;
   end if;
@@ -189,7 +225,7 @@ begin
       select * into m from pi_protected_match(new.url, new.name, new.part_number, maker, new.id);
       if m.competitor_id is not null and not exists (select 1 from pi_competitor_holds h join pi_competitor_hold_decisions d on d.hold_id = h.id
             where d.decision = 'distinct' and h.matched_competitor_id = m.competitor_id and h.url_key is not distinct from pi_listing_url(new.url) and h.name_key = pi_norm_txt(new.name)) then
-        raise exception 'PI_HELD: this listing may be a protected product (%) and needs review', m.reason;
+        raise log 'PI_REFUSED PI_HELD role=% user=%', current_user, auth.uid(); raise exception 'PI_HELD: this listing may be a protected product (%) and needs review', m.reason;
       end if;
     end if;
   end if;
@@ -197,9 +233,12 @@ begin
 
   n := to_jsonb(new); o := to_jsonb(old);
   if (n - '{updated_at,url_norm,part_number_norm}'::text[]) = (o - '{updated_at,url_norm,part_number_norm}'::text[]) then return new; end if;
-  if pi_is_app() then raise exception 'PI_PROTECTED: a protected record changes only through research or an approved review'; end if;
+  if pi_is_app() then raise log 'PI_REFUSED PI_PROTECTED role=% user=%', current_user, auth.uid(); raise exception 'PI_PROTECTED: a protected record changes only through research or an approved review'; end if;
   disputed := pi_open_dispute(old.id) is not null; cap := pi_fit_cap(old.id);
-  frozen := array['name', 'manufacturer_id', 'url', 'part_number', 'our_product_id'];
+  frozen := array['name', 'manufacturer_id', 'url', 'part_number', 'our_product_id', 'evidence_id', 'source_id'];
+  if not exists (select 1 from pi_competitor_reviews r join pi_competitor_disputes d on d.id = r.dispute_id where d.competitor_product_id = old.id and r.component = new.component) then
+    frozen := frozen || array['component'];
+  end if;
   if disputed then frozen := frozen || array['component', 'price', 'currency', 'price_observed_at', 'claimed_fitment', 'applicability', 'basis', 'evidence_id', 'source_id', 'component_conflict', 'adjustability', 'dimensions']; end if;
   if cap is not null then
     frozen := frozen || array['claimed_fitment'];
@@ -237,6 +276,7 @@ begin
   end if;
   if not held then if tg_op = 'DELETE' then return old; end if; return new; end if;
   if pi_is_app() or tg_op = 'DELETE' then
+    raise log 'PI_REFUSED % role=% user=%', tg_table_name, current_user, auth.uid();
     raise exception '%', case when tg_table_name = 'pi_competitor_applications' then 'PI_LINKS: vehicle links of a protected record cannot be changed'
                               else 'PI_HISTORY: price history of a protected record cannot be changed' end;
   end if;
@@ -254,7 +294,7 @@ create or replace function pi_evidence_is_protected(e uuid) returns boolean lang
 create or replace function pi_protect_evidence() returns trigger language plpgsql as $$
 begin
   if tg_op = 'INSERT' then
-    if new.extracted ? 'correction_of' and current_user in ('anon', 'authenticated', 'service_role') then raise exception 'PI_NOTE: correction notes can only be added by a reviewed database change'; end if;
+    if new.extracted ? 'correction_of' and current_user in ('anon', 'authenticated', 'service_role') then raise log 'PI_REFUSED PI_NOTE role=% user=%', current_user, auth.uid(); raise exception 'PI_NOTE: correction notes can only be added by a reviewed database change'; end if;
     return new;
   end if;
   -- deleting a project or a user only clears the link to it
@@ -262,27 +302,60 @@ begin
      and (new.project_id is null or new.project_id = old.project_id) and (new.created_by is null or new.created_by = old.created_by) then
     return new;
   end if;
-  if old.extracted ? 'correction_of' then raise exception 'PI_NOTE: correction notes are append-only'; end if;
-  if tg_op = 'UPDATE' and new.extracted ? 'correction_of' and current_user in ('anon', 'authenticated', 'service_role') then raise exception 'PI_NOTE: evidence cannot be turned into a correction note'; end if;
-  if pi_evidence_is_protected(old.id) then raise exception 'PI_EVIDENCE: evidence of a protected record is kept as captured'; end if;
-  if pi_is_app() and exists (select 1 from pi_engine_evidence where evidence_id = old.id) then raise exception 'PI_EVIDENCE: research evidence cannot be edited or deleted by hand'; end if;
+  if old.extracted ? 'correction_of' then raise log 'PI_REFUSED PI_NOTE role=% user=%', current_user, auth.uid(); raise exception 'PI_NOTE: correction notes are append-only'; end if;
+  if tg_op = 'UPDATE' and new.extracted ? 'correction_of' and current_user in ('anon', 'authenticated', 'service_role') then raise log 'PI_REFUSED PI_NOTE role=% user=%', current_user, auth.uid(); raise exception 'PI_NOTE: evidence cannot be turned into a correction note'; end if;
+  if pi_evidence_is_protected(old.id) then raise log 'PI_REFUSED PI_EVIDENCE role=% user=%', current_user, auth.uid(); raise exception 'PI_EVIDENCE: evidence of a protected record is kept as captured'; end if;
+  if pi_is_app() and exists (select 1 from pi_engine_evidence where evidence_id = old.id) then raise log 'PI_REFUSED PI_EVIDENCE role=% user=%', current_user, auth.uid(); raise exception 'PI_EVIDENCE: research evidence cannot be edited or deleted by hand'; end if;
   if tg_op = 'DELETE' then return old; end if;
   return new;
 end $$;
 
 create or replace function pi_mark_engine_evidence() returns trigger language plpgsql security definer set search_path = public, pg_temp as $$
-begin insert into pi_engine_evidence (evidence_id) values (new.id) on conflict do nothing; return null; end $$;
+declare f uuid;
+begin
+  select p.id into f from pi_page_fetches p join pi_sources s on s.id = new.source_id
+   where p.id::text = new.extracted->>'fetch_id' and p.project_id = new.project_id and pi_norm_url(p.url) = pi_norm_url(s.url);
+  insert into pi_engine_evidence (evidence_id, fetch_id, content_hash)
+    values (new.id, f, pi_evidence_hash(new.source_id, new.evidence_type::text, new.claim, new.quote, new.extracted)) on conflict do nothing;
+  return null;
+end $$;
 -- the role test has to run as the inserting role, so it sits in the trigger's WHEN clause
-drop trigger if exists pi_evidence_engine on pi_evidence;
-create trigger pi_evidence_engine after insert on pi_evidence for each row when (current_user = 'service_role') execute function pi_mark_engine_evidence();
+create or replace trigger pi_evidence_engine after insert on pi_evidence for each row when (current_user = 'service_role') execute function pi_mark_engine_evidence();
 
 create or replace function pi_protect_source_url() returns trigger language plpgsql as $$
 begin
   if (new.url, new.domain) is distinct from (old.url, old.domain) and exists (select 1 from pi_evidence e where e.source_id = old.id
         and (pi_evidence_is_protected(e.id) or (pi_is_app() and exists (select 1 from pi_engine_evidence g where g.evidence_id = e.id)))) then
-    raise exception 'PI_SOURCE: the address behind kept evidence cannot be changed';
+    raise log 'PI_REFUSED PI_SOURCE role=% user=%', current_user, auth.uid(); raise exception 'PI_SOURCE: the address behind kept evidence cannot be changed';
   end if;
   return new;
+end $$;
+
+-- only the research function, inside a running job step, can record a page it read; the time is the database's
+create or replace function pi_record_fetch(p jsonb) returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare j record; rid uuid;
+begin
+  select s.id step_id, b.id job_id, b.project_id into j from pi_job_steps s join pi_jobs b on b.id = s.job_id
+   where s.id = (p->>'step_id')::uuid and s.status = 'running' and b.status = 'running';
+  if j.step_id is null then raise exception 'PI_FETCH: no running research step'; end if;
+  if coalesce((p->>'http_status')::int, 0) <> 200 or length(coalesce(p->>'page_text', '')) = 0 then raise exception 'PI_FETCH: no page was read'; end if;
+  insert into pi_page_fetches (job_id, step_id, project_id, url, http_status, page_text)
+    values (j.job_id, j.step_id, j.project_id, p->>'url', 200, left(p->>'page_text', 200000)) returning id into rid;
+  return jsonb_build_object('id', rid);
+end $$;
+
+-- deleting something a protected row points at would silently detach it
+create or replace function pi_keep_referenced() returns trigger language plpgsql as $$
+declare used boolean;
+begin
+  if tg_table_name = 'pi_sources' then
+    used := exists (select 1 from pi_competitor_price_history h where h.source_id = old.id and pi_is_protected(h.competitor_product_id))
+         or exists (select 1 from pi_competitor_products c where c.source_id = old.id and pi_is_protected(c.id));
+  elsif tg_table_name = 'pi_manufacturers' then used := exists (select 1 from pi_competitor_products c where c.manufacturer_id = old.id and pi_is_protected(c.id));
+  else used := exists (select 1 from pi_competitor_products c where c.our_product_id = old.id and pi_is_protected(c.id));
+  end if;
+  if used then raise log 'PI_REFUSED PI_RELATION role=% user=%', current_user, auth.uid(); raise exception 'PI_RELATION: a protected record refers to this'; end if;
+  return old;
 end $$;
 
 -- a new observation never refreshes kept evidence: it becomes its own row
@@ -297,6 +370,7 @@ begin
     select * into e from pi_evidence x where source_id = v_src and pi_norm_txt(claim) like pi_norm_txt(v_plain) || '%'
        and (pi_norm_txt(claim) in (pi_norm_txt(v_plain), pi_norm_txt(v_plain || v_sfx)) or pi_norm_txt(claim) like pi_norm_txt(v_plain) || ' [observation %')
        and (not v_has or (coalesce(extracted->>'basis', '') = 'full_page') = v_ver) and not pi_evidence_is_protected(x.id)
+       and not coalesce(p->'extracted' ? 'fetch_id', false) and not exists (select 1 from pi_engine_evidence g where g.evidence_id = x.id and g.fetch_id is not null)
      order by (claim = v_plain) desc, created_at limit 1 for update;
     if e.id is null then
       if v_has and exists (select 1 from pi_evidence where source_id = v_src and pi_norm_txt(claim) = pi_norm_txt(v_plain)) then v_claim := v_plain || v_sfx; end if;
@@ -323,7 +397,7 @@ end $$;
 
 ------------------------------------------------------------------ ingest: validated currency, verified type, held duplicates
 create or replace function pi_ingest_competitor(p jsonb) returns jsonb language plpgsql as $$
-declare v_keep boolean := false; v_proj uuid := nullif(p->>'project_id', '')::uuid; v_mfr uuid := pi_ingest_manufacturer(p->>'manufacturer', 'aftermarket'); c pi_competitor_products; existed boolean; m record; h uuid;
+declare v_keep boolean := false; v_proj uuid := nullif(p->>'project_id', '')::uuid; v_mfr uuid := pi_ingest_manufacturer(p->>'manufacturer', 'aftermarket'); c pi_competitor_products; existed boolean; m record; h uuid; v_key text; v_job uuid; v_ident jsonb;
         v_cur text := upper(nullif(btrim(p->>'currency'), '')); v_price numeric; v_changed boolean := false; v uuid;
         v_comp text := nullif(p->>'component', ''); v_app text := nullif(p->>'applicability', ''); v_ev uuid := nullif(p->>'evidence_id', '')::uuid; v_basis text := nullif(p->>'basis', '');
 begin
@@ -339,15 +413,19 @@ begin
   existed := c.id is not null;
   if not existed then
     select * into m from pi_protected_match(p->>'url', p->>'name', p->>'part_number', p->>'manufacturer');
+    v_key := coalesce(pi_listing_url(p->>'url'), '');
     if m.competitor_id is not null and not exists (select 1 from pi_competitor_holds x join pi_competitor_hold_decisions d on d.hold_id = x.id
-          where d.decision = 'distinct' and x.matched_competitor_id = m.competitor_id and x.url_key is not distinct from pi_listing_url(p->>'url') and x.name_key = pi_norm_txt(p->>'name')) then
-      select x.id into h from pi_competitor_holds x where x.matched_competitor_id = m.competitor_id and x.url_key is not distinct from pi_listing_url(p->>'url') and x.name_key = pi_norm_txt(p->>'name');
+          where d.decision = 'distinct' and x.matched_competitor_id = m.competitor_id and x.url_key = v_key and x.name_key = pi_norm_txt(p->>'name')) then
+      v_job := coalesce(nullif(p->>'job_id', '')::uuid, (select b.id from pi_jobs b where b.project_id = v_proj and b.status = 'running' limit 1));
+      select e.extracted->'fields'->'identity' into v_ident from pi_evidence e where e.id = v_ev;
+      select x.id into h from pi_competitor_holds x where x.matched_competitor_id = m.competitor_id and x.url_key = v_key and x.name_key = pi_norm_txt(p->>'name');
       if h is null then
-        insert into pi_competitor_holds (matched_competitor_id, match_reason, url_key, name_key, payload)
-          values (m.competitor_id, m.reason, pi_listing_url(p->>'url'), pi_norm_txt(p->>'name'), p) returning id into h;
+        insert into pi_competitor_holds (matched_competitor_id, match_reason, confidence, url_key, name_key, original_url, identity, evidence_id, job_id, payload)
+          values (m.competitor_id, m.reason, m.confidence, v_key, pi_norm_txt(p->>'name'), p->>'url', v_ident, v_ev, v_job, p) returning id into h;
       end if;
+      insert into pi_competitor_hold_sightings (hold_id, job_id, evidence_id, original_url, identity, payload) values (h, v_job, v_ev, p->>'url', v_ident, p);
       -- 'id' is the protected record so older engine versions keep working; nothing was written to it
-      return jsonb_build_object('id', m.competitor_id, 'held', true, 'hold_id', h, 'existing', true, 'price_changed', false, 'preserved_classification', false);
+      return jsonb_build_object('id', m.competitor_id, 'held', true, 'hold_id', h, 'confidence', m.confidence, 'existing', true, 'price_changed', false, 'preserved_classification', false);
     end if;
     insert into pi_competitor_products (manufacturer_id, name, part_number, url, price, currency, price_observed_at, claimed_fitment, dimensions, materials, construction,
                                         adjustability, included_hardware, availability, warranty, source_id, our_product_id, component, applicability, evidence_id, basis)
@@ -398,10 +476,16 @@ end $$;
 
 -- Evidence that may lift a protection: collected by research after it, read from a page, identity verified, about this product, from a different site, not a marketplace.
 create or replace function pi_release_evidence(p_competitor uuid, p_evidence uuid, p_after timestamptz) returns jsonb language plpgsql stable security definer set search_path = public, pg_temp as $$
-declare e pi_evidence; u text; site text; body text; missing text;
+declare e pi_evidence; g pi_engine_evidence; f pi_page_fetches; u text; site text; body text; missing text;
 begin
   select * into e from pi_evidence where id = p_evidence;
-  if e.id is null or not exists (select 1 from pi_engine_evidence where evidence_id = e.id) then raise exception 'PI_PROOF: the evidence was not collected by research'; end if;
+  select * into g from pi_engine_evidence where evidence_id = e.id;
+  if e.id is null or g.evidence_id is null then raise exception 'PI_PROOF: the evidence was not collected by research'; end if;
+  if g.content_hash <> pi_evidence_hash(e.source_id, e.evidence_type::text, e.claim, e.quote, e.extracted) then raise exception 'PI_PROOF: the evidence was altered after capture'; end if;
+  select * into f from pi_page_fetches where id = g.fetch_id;
+  if f.id is null then raise exception 'PI_PROOF: there is no page-fetch record for this evidence'; end if;
+  if f.retrieved_at <= p_after then raise exception 'PI_PROOF: the page was fetched before the protection'; end if;
+  if pi_flat(e.quote) = '  ' or position(pi_flat(e.quote) in pi_flat(f.page_text)) = 0 then raise exception 'PI_PROOF: the quotation is not in the fetched page'; end if;
   if e.evidence_type in ('manual_note', 'ai_summary', 'platform_inference') or coalesce(e.extracted->>'basis', '') <> 'full_page' then raise exception 'PI_PROOF: the evidence was not read from a full page'; end if;
   if e.created_at <= p_after then raise exception 'PI_PROOF: the evidence is older than the protection'; end if;
   if coalesce(e.extracted->'fields'->'identity'->>'status', '') <> 'verified' then raise exception 'PI_PROOF: the product identity in the evidence is not verified'; end if;
@@ -419,8 +503,9 @@ begin
 end $$;
 
 create or replace function pi_resolve_competitor_dispute(p jsonb) returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
-declare who uuid := pi_require_reviewer(); d pi_competitor_disputes; snap jsonb; rid uuid;
+declare who uuid; d pi_competitor_disputes; snap jsonb; rid uuid;
 begin
+  who := pi_require_reviewer();
   select * into d from pi_competitor_disputes where id = (p->>'dispute_id')::uuid;
   if d.id is null then raise exception 'PI_PROOF: no such dispute'; end if;
   if not pi_meaningful(p->>'note') then raise exception 'PI_REASON: write what was checked, in at least three words'; end if;
@@ -430,12 +515,17 @@ begin
     values (d.id, (p->>'evidence_id')::uuid, p->>'component', p->>'note', who, snap) returning id into rid;
   insert into pi_competitor_protected_evidence (competitor_product_id, evidence_id) values (d.competitor_product_id, (p->>'evidence_id')::uuid) on conflict do nothing;
   update pi_competitor_products set component = p->>'component' where id = d.competitor_product_id;
-  return jsonb_build_object('review_id', rid);
+  return jsonb_build_object('ok', true, 'review_id', rid);
+exception when raise_exception or check_violation or unique_violation or not_null_violation or foreign_key_violation or invalid_text_representation then
+  -- returned, not raised, so that this log row is committed
+  insert into pi_competitor_audit (table_name, action, user_id, new_row) values ('pi_resolve_competitor_dispute', 'refused', auth.uid(), jsonb_build_object('request', p, 'error', sqlerrm));
+  return jsonb_build_object('ok', false, 'error', sqlerrm);
 end $$;
 
 create or replace function pi_release_fit_lock(p jsonb) returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
-declare who uuid := pi_require_reviewer(); l pi_competitor_fit_locks; snap jsonb; rid uuid;
+declare who uuid; l pi_competitor_fit_locks; snap jsonb; rid uuid;
 begin
+  who := pi_require_reviewer();
   select * into l from pi_competitor_fit_locks where id = (p->>'lock_id')::uuid;
   if l.id is null then raise exception 'PI_PROOF: no such lock'; end if;
   if not pi_meaningful(p->>'note') then raise exception 'PI_REASON: write what was checked, in at least three words'; end if;
@@ -445,20 +535,29 @@ begin
   end if;
   insert into pi_competitor_fit_releases (lock_id, note, reviewer_id, evidence_id, evidence_snapshot) values (l.id, p->>'note', who, (p->>'evidence_id')::uuid, snap) returning id into rid;
   insert into pi_competitor_protected_evidence (competitor_product_id, evidence_id) values (l.competitor_product_id, (p->>'evidence_id')::uuid) on conflict do nothing;
-  return jsonb_build_object('release_id', rid);
+  return jsonb_build_object('ok', true, 'release_id', rid);
+exception when raise_exception or check_violation or unique_violation or not_null_violation or foreign_key_violation or invalid_text_representation then
+  -- returned, not raised, so that this log row is committed
+  insert into pi_competitor_audit (table_name, action, user_id, new_row) values ('pi_release_fit_lock', 'refused', auth.uid(), jsonb_build_object('request', p, 'error', sqlerrm));
+  return jsonb_build_object('ok', false, 'error', sqlerrm);
 end $$;
 
 create or replace function pi_review_competitor_hold(p jsonb) returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
-declare who uuid := pi_require_reviewer(); h pi_competitor_holds; did uuid;
+declare who uuid; h pi_competitor_holds; did uuid;
 begin
+  who := pi_require_reviewer();
   select * into h from pi_competitor_holds where id = (p->>'hold_id')::uuid;
   if h.id is null then raise exception 'PI_PROOF: no such held listing'; end if;
   if not pi_meaningful(p->>'note') then raise exception 'PI_REASON: write what was checked, in at least three words'; end if;
-  if p->>'decision' = 'distinct' and h.match_reason in ('known address', 'known part number') then
-    raise exception 'PI_PROOF: a listing at a known address or with a known part number is the same product';
+  if p->>'decision' = 'distinct' and h.confidence = 'certain' then
+    raise exception 'PI_PROOF: this listing is certainly the protected product';
   end if;
   insert into pi_competitor_hold_decisions (hold_id, decision, note, reviewer_id) values (h.id, p->>'decision', p->>'note', who) returning id into did;
-  return jsonb_build_object('decision_id', did);
+  return jsonb_build_object('ok', true, 'decision_id', did);
+exception when raise_exception or check_violation or unique_violation or not_null_violation or foreign_key_violation or invalid_text_representation then
+  -- returned, not raised, so that this log row is committed
+  insert into pi_competitor_audit (table_name, action, user_id, new_row) values ('pi_review_competitor_hold', 'refused', auth.uid(), jsonb_build_object('request', p, 'error', sqlerrm));
+  return jsonb_build_object('ok', false, 'error', sqlerrm);
 end $$;
 
 ------------------------------------------------------------------ audit of every change made by a signed-in person
@@ -479,7 +578,7 @@ alter function pi_tick_valid(jsonb) set search_path = public, vault, pg_temp;
 ------------------------------------------------------------------ grants
 do $$ declare f text; begin
   foreach f in array array['pi_is_app()', 'pi_valid_currency(text)', 'pi_meaningful(text)', 'pi_site(text)', 'pi_listing_url(text)', 'pi_maker_key(text)', 'pi_name_tokens(text,text)',
-     'pi_is_protected(uuid)', 'pi_fit_cap(uuid)', 'pi_open_dispute(uuid)', 'pi_appl_rank(text)', 'pi_evidence_is_protected(uuid)', 'pi_protected_match(text,text,text,text,uuid)',
+     'pi_is_protected(uuid)', 'pi_fit_cap(uuid)', 'pi_open_dispute(uuid)', 'pi_appl_rank(text)', 'pi_evidence_is_protected(uuid)', 'pi_protected_match(text,text,text,text,uuid)', 'pi_is_link_product(text)', 'pi_flat(text)', 'pi_evidence_hash(uuid,text,text,text,jsonb)',
      'pi_norm_url(text)', 'pi_norm_pn(text)', 'pi_norm_txt(text)'] loop
     execute format('revoke all on function %s from public, anon', f);
     execute format('grant execute on function %s to authenticated, service_role', f);
@@ -491,46 +590,63 @@ do $$ declare f text; begin
     execute format('revoke all on function %s from public, anon, service_role', f);
     execute format('grant execute on function %s to authenticated', f);
   end loop;
-  foreach f in array array['pi_ingest_competitor(jsonb)', 'pi_ingest_evidence(jsonb)'] loop
+  foreach f in array array['pi_ingest_competitor(jsonb)', 'pi_ingest_evidence(jsonb)', 'pi_record_fetch(jsonb)'] loop
     execute format('revoke all on function %s from public, anon, authenticated', f);
     execute format('grant execute on function %s to service_role', f);
   end loop;
 end $$;
 
------------------------------------------------------------------- triggers (the earlier, narrower ones are replaced)
-drop trigger if exists pi_competitor_products_dispute on pi_competitor_products;
-drop trigger if exists pi_competitor_products_fitlock on pi_competitor_products;
-drop trigger if exists pi_competitor_products_guard on pi_competitor_products;
-create trigger pi_competitor_products_guard before insert or update or delete on pi_competitor_products for each row execute function pi_guard_competitor();
-drop function if exists pi_guard_disputed_product();
-drop function if exists pi_guard_fit_lock();
-drop trigger if exists pi_competitor_applications_dispute on pi_competitor_applications;
-drop trigger if exists pi_competitor_applications_guard on pi_competitor_applications;
-create trigger pi_competitor_applications_guard before insert or update or delete on pi_competitor_applications for each row execute function pi_guard_competitor_child();
-drop trigger if exists pi_price_history_dispute on pi_competitor_price_history;
-drop trigger if exists pi_price_history_keep on pi_competitor_price_history;
-drop trigger if exists pi_price_history_guard on pi_competitor_price_history;
-create trigger pi_price_history_guard before insert or update or delete on pi_competitor_price_history for each row execute function pi_guard_competitor_child();
-drop function if exists pi_guard_disputed_child();
-drop function if exists pi_keep_disputed_history();
-
-drop trigger if exists pi_disputes_register on pi_competitor_disputes;
-create trigger pi_disputes_register after insert on pi_competitor_disputes for each row execute function pi_track_protected();
-drop trigger if exists pi_fit_locks_register on pi_competitor_fit_locks;
-create trigger pi_fit_locks_register after insert on pi_competitor_fit_locks for each row execute function pi_track_protected();
-drop trigger if exists pi_competitor_products_register on pi_competitor_products;
-create trigger pi_competitor_products_register after update on pi_competitor_products for each row execute function pi_track_protected();
-
-do $$ declare t text; begin
-  foreach t in array array['pi_competitor_products', 'pi_competitor_applications', 'pi_competitor_price_history'] loop
-    execute format('drop trigger if exists %I on %I', t || '_audit', t);
-    execute format('create trigger %I after insert or update or delete on %I for each row execute function pi_audit_competitor()', t || '_audit', t);
-  end loop;
+create or replace function pi_guard_competitor_link() returns trigger language plpgsql as $$
+begin
+  if not (pi_is_protected(old.a_id) or pi_is_protected(old.b_id)) then if tg_op = 'DELETE' then return old; end if; return new; end if;
+  if current_user = 'service_role' then return null; end if;
+  raise log 'PI_REFUSED PI_LINKS role=% user=%', current_user, auth.uid();
+  raise exception 'PI_LINKS: comparison links of a protected record cannot be changed';
 end $$;
 
------------------------------------------------------------------- register what is already protected
+------------------------------------------------------------------ 1. register what is already protected
 do $$ declare c uuid; begin
   for c in select competitor_product_id from pi_competitor_disputes union select competitor_product_id from pi_competitor_fit_locks loop
     perform pi_register_protected(c);
   end loop;
 end $$;
+
+------------------------------------------------------------------ 2. add the new triggers beside the old ones
+create or replace trigger pi_competitor_products_guard before insert or update or delete on pi_competitor_products for each row execute function pi_guard_competitor();
+create or replace trigger pi_competitor_applications_guard before insert or update or delete on pi_competitor_applications for each row execute function pi_guard_competitor_child();
+create or replace trigger pi_price_history_guard before insert or update or delete on pi_competitor_price_history for each row execute function pi_guard_competitor_child();
+create or replace trigger pi_competitor_links_guard before update or delete on pi_competitor_links for each row execute function pi_guard_competitor_link();
+create or replace trigger pi_sources_keep before delete on pi_sources for each row execute function pi_keep_referenced();
+create or replace trigger pi_manufacturers_keep before delete on pi_manufacturers for each row execute function pi_keep_referenced();
+create or replace trigger pi_products_keep before delete on pi_products for each row execute function pi_keep_referenced();
+create or replace trigger pi_disputes_register after insert on pi_competitor_disputes for each row execute function pi_track_protected();
+create or replace trigger pi_fit_locks_register after insert on pi_competitor_fit_locks for each row execute function pi_track_protected();
+create or replace trigger pi_competitor_products_register after update on pi_competitor_products for each row execute function pi_track_protected();
+do $$ declare t text; begin
+  foreach t in array array['pi_competitor_products', 'pi_competitor_applications', 'pi_competitor_price_history'] loop
+    execute format('create or replace trigger %I after insert or update or delete on %I for each row execute function pi_audit_competitor()', t || '_audit', t);
+  end loop;
+end $$;
+
+------------------------------------------------------------------ 3. check before removing anything
+do $$ begin
+  if exists (select 1 from (select competitor_product_id c, historical_evidence_id e from pi_competitor_disputes union all select competitor_product_id, null from pi_competitor_fit_locks) x
+              where not exists (select 1 from pi_competitor_identities i where i.competitor_product_id = x.c and i.kind = 'url')
+                 or not exists (select 1 from pi_competitor_protected_evidence p where p.competitor_product_id = x.c)
+                 or exists (select 1 from (select competitor_product_id c2, correction_evidence_id n from pi_competitor_disputes union all select competitor_product_id, correction_evidence_id from pi_competitor_fit_locks) y
+                             where y.c2 = x.c and not exists (select 1 from pi_competitor_protected_evidence p where p.competitor_product_id = y.c2 and p.evidence_id = y.n))
+                 or (x.e is not null and not exists (select 1 from pi_competitor_protected_evidence p where p.competitor_product_id = x.c and p.evidence_id = x.e))) then
+    raise exception 'PI_MIGRATE: an existing protected record was not fully registered';
+  end if;
+end $$;
+
+------------------------------------------------------------------ 4. only now remove the narrower old triggers
+drop trigger if exists pi_competitor_products_dispute on pi_competitor_products;
+drop trigger if exists pi_competitor_products_fitlock on pi_competitor_products;
+drop trigger if exists pi_competitor_applications_dispute on pi_competitor_applications;
+drop trigger if exists pi_price_history_dispute on pi_competitor_price_history;
+drop trigger if exists pi_price_history_keep on pi_competitor_price_history;
+drop function if exists pi_guard_disputed_product();
+drop function if exists pi_guard_fit_lock();
+drop function if exists pi_guard_disputed_child();
+drop function if exists pi_keep_disputed_history();

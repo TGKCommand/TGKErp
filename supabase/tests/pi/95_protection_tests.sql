@@ -27,13 +27,38 @@ begin
 end $$;
 create or replace function t.be(role_name text, sub text) returns void language plpgsql as $$
 begin reset role; perform set_config('request.jwt.claim.sub', coalesce(sub, ''), true); if role_name <> 'owner' then execute format('set local role %I', role_name); end if; end $$;
+-- a running research step, as the queue would leave it while a page is being read
+create or replace function t.step() returns void language plpgsql as $$
+declare pr uuid; j uuid; s uuid;
+begin
+  insert into pi_projects (title, research_type) values ('protection test', 'vehicle') returning id into pr;
+  insert into pi_jobs (project_id, status) values (pr, 'running') returning id into j;
+  insert into pi_job_steps (job_id, seq, kind, status) values (j, 1, 'competitor_search', 'running') returning id into s;
+  perform t.put('proj', pr::text); perform t.put('job', j::text); perform t.put('step', s::text);
+end $$;
+-- denied approvals are returned, not raised, so their log row is committed
+create or replace function t.denied(q text, expect text, label text) returns void language plpgsql as $$
+declare r jsonb; n bigint; m bigint; role_ text := current_setting('role');
+begin
+  reset role; select count(*) into n from pi_competitor_audit where action = 'refused';
+  if role_ <> 'none' then execute format('set local role %I', role_); end if;
+  execute q into r;
+  reset role; select count(*) into m from pi_competitor_audit where action = 'refused';
+  if role_ <> 'none' then execute format('set local role %I', role_); end if;
+  if coalesce((r->>'ok')::boolean, true) or coalesce(r->>'error', '') !~ expect then raise exception 'TEST FAILED: % (expected %, got: %)', label, expect, r; end if;
+  if m <> n + 1 then raise exception 'TEST FAILED: % (refusal not logged: % -> %)', label, n, m; end if;
+  raise notice 'PASS  % [% ; logged]', label, expect;
+end $$;
 -- research evidence, written by the research role
 create or replace function t.evidence(url text, body text, opts jsonb default '{}') returns jsonb language plpgsql as $$
-declare s jsonb; e jsonb;
+declare s jsonb; e jsonb; f jsonb;
 begin
   s := pi_ingest_source(jsonb_build_object('url', url, 'source_type', 'retailer'));
-  e := pi_ingest_evidence(jsonb_build_object('source_id', s->>'id', 'evidence_type', coalesce(opts->>'type', 'retailer'), 'claim', 'competitor listing: ' || body, 'quote', left(body, 400), 'confidence', 70,
-         'extracted', jsonb_build_object('basis', coalesce(opts->>'basis', 'full_page'), 'component', coalesce(opts->>'component', 'link_rod'), 'passage', body,
+  if coalesce(opts->>'fetch', 'yes') = 'yes' then
+    f := pi_record_fetch(jsonb_build_object('step_id', t.id('step'), 'url', url, 'http_status', 200, 'page_text', coalesce(opts->>'page', body)));
+  end if;
+  e := pi_ingest_evidence(jsonb_build_object('source_id', s->>'id', 'project_id', t.id('proj'), 'evidence_type', coalesce(opts->>'type', 'retailer'), 'claim', 'competitor listing: ' || body, 'quote', left(body, 400), 'confidence', 70,
+         'extracted', jsonb_strip_nulls(jsonb_build_object('fetch_id', f->>'id')) || jsonb_build_object('basis', coalesce(opts->>'basis', 'full_page'), 'component', coalesce(opts->>'component', 'link_rod'), 'passage', body,
            'fields', jsonb_build_object('identity', jsonb_build_object('status', coalesce(opts->>'identity', 'verified')), 'fitment', coalesce(opts->'fitment', '{}'::jsonb)))));
   return jsonb_build_object('source_id', s->>'id', 'evidence_id', e->>'id');
 end $$;
@@ -49,6 +74,7 @@ begin
   insert into profiles (id, role) values (admin::uuid, 'admin'), (listed::uuid, 'admin'), (staff::uuid, 'staff') on conflict (id) do update set role = excluded.role;
   insert into pi_competitor_reviewers (user_id) values (listed::uuid) on conflict do nothing;
 
+  perform t.step();
   perform t.be('service_role', null);
   veh := (pi_ingest_vehicle('{"make":"Porsche","model":"Protect Cayenne"}')->>'id')::uuid;
   perform t.put('veh', veh::text);
@@ -90,10 +116,10 @@ begin
   foreach f in array calls loop
     perform t.be('anon', null);          perform t.refused(f, 'permission denied for function', 'anonymous: ' || left(f, 40));
     perform t.be('service_role', null);  perform t.refused(f, 'permission denied for function', 'research role: ' || left(f, 40));
-    perform t.be('authenticated', null); perform t.refused(f, 'PI_REVIEWER', 'session with no user: ' || left(f, 40));
-    perform t.be('authenticated', nobody); perform t.refused(f, 'PI_REVIEWER', 'signed-in non-admin: ' || left(f, 40));
-    perform t.be('authenticated', staff);  perform t.refused(f, 'PI_REVIEWER', 'staff: ' || left(f, 40));
-    perform t.be('authenticated', admin);  perform t.refused(f, 'PI_REVIEWER', 'admin who is not a listed approver: ' || left(f, 40));
+    perform t.be('authenticated', null); perform t.denied(f, 'PI_REVIEWER', 'session with no user: ' || left(f, 40));
+    perform t.be('authenticated', nobody); perform t.denied(f, 'PI_REVIEWER', 'signed-in non-admin: ' || left(f, 40));
+    perform t.be('authenticated', staff);  perform t.denied(f, 'PI_REVIEWER', 'staff: ' || left(f, 40));
+    perform t.be('authenticated', admin);  perform t.denied(f, 'PI_REVIEWER', 'admin who is not a listed approver: ' || left(f, 40));
   end loop;
   perform t.be('authenticated', admin);
   perform t.refused(format('insert into pi_competitor_reviewers (user_id) values (%L)', admin), 'permission denied for table pi_competitor_reviewers', 'an admin cannot list themselves as approver');
@@ -199,21 +225,30 @@ begin
       ('second known source address', 'Something else', null, null, 'https://quen.example/parts/quennel-a8.html'),
       ('known part number, other site and spelling', 'Lowering kit', 'QuennelMotorsports', 'qn0151', 'https://reseller.example/q'),
       ('same maker, part number missing', 'A8 D4 adjustable links', 'Quennel Motorsports', null, 'https://reseller.example/q2')) v(label, name, maker, pn, url) loop
-    r := pi_ingest_competitor(jsonb_build_object('name', x.name, 'manufacturer', x.maker, 'part_number', x.pn, 'url', x.url, 'price', 10, 'currency', 'USD', 'basis', 'full_page'));
+    r := pi_ingest_competitor(jsonb_build_object('name', x.name, 'job_id', t.id('job'), 'manufacturer', x.maker, 'part_number', x.pn, 'url', x.url, 'price', 10, 'currency', 'USD', 'basis', 'full_page'));
     perform t.eq(r->>'held', 'true', 'held for review: ' || x.label);
   end loop;
   r := pi_ingest_competitor('{"name":"Zorblax Cayenne Links","manufacturer":"Zorblax","url":"https://zorb.example/shop/cayenne-new","basis":"full_page"}');
   perform t.be('owner', null);
   perform t.eq((select count(*)::text from pi_competitor_products), n, 'nothing was saved or merged');
   perform t.eq((select count(*)::text from pi_competitor_holds), '6', 'a repeat does not add a second hold');
+  perform t.eq((select string_agg(review_status || ':' || sightings, ',') from pi_competitor_hold_queue where original_url like '%cayenne-new'), 'pending:2', 'every sighting of a held listing is kept, pending review');
+  perform t.eq((select bool_and(job_id is not null and original_url is not null and confidence in ('certain', 'probable', 'possible'))::text from pi_competitor_holds), 'true', 'holds keep the original address, confidence and research job');
+  perform t.be('service_role', null);
+  foreach n in array array['Zorblax Cayenne Strut Brace', 'Zorblax Macan Lowering Links', 'Zorblax Cayenne Floor Mats', 'Zorblax Golf Coilovers'] loop
+    r := pi_ingest_competitor(jsonb_build_object('name', n, 'manufacturer', 'Zorblax', 'url', 'https://zorb.example/x/' || md5(n), 'basis', 'full_page'));
+    perform t.eq(coalesce(r->>'held', 'false'), 'false', 'same maker and website, different product, not held: ' || n);
+  end loop;
+  perform t.be('owner', null);
+  select count(*)::text into n from pi_competitor_products;
   perform t.put('h_sim', (select id::text from pi_competitor_holds where url_key like '%cayenne-new'));
   perform t.put('h_url', (select id::text from pi_competitor_holds where match_reason = 'known address' limit 1));
   perform t.be('service_role', null);
   r := pi_ingest_competitor('{"name":"Zorblax Golf Exhaust","manufacturer":"Zorblax","url":"https://zorb.example/golf","basis":"full_page"}');
   perform t.eq(coalesce(r->>'held', 'false'), 'false', 'an unrelated product of the same maker is not held');
   perform t.be('authenticated', listed);
-  perform t.refused(format('select pi_review_competitor_hold(%L)', jsonb_build_object('hold_id', t.id('h_url'), 'decision', 'distinct', 'note', 'looks like another product')), 'PI_PROOF', 'a known address cannot be declared distinct');
-  perform t.refused(format('select pi_review_competitor_hold(%L)', jsonb_build_object('hold_id', t.id('h_sim'), 'decision', 'distinct', 'note', E' \n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n ')), 'PI_REASON', 'a newline-only reason is refused');
+  perform t.denied(format('select pi_review_competitor_hold(%L)', jsonb_build_object('hold_id', t.id('h_url'), 'decision', 'distinct', 'note', 'looks like another product')), 'PI_PROOF', 'a known address cannot be declared distinct');
+  perform t.denied(format('select pi_review_competitor_hold(%L)', jsonb_build_object('hold_id', t.id('h_sim'), 'decision', 'distinct', 'note', E' \n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n ')), 'PI_REASON', 'a newline-only reason is refused');
   perform pi_review_competitor_hold(jsonb_build_object('hold_id', t.id('h_sim'), 'decision', 'distinct', 'note', 'different kit with sensors included'));
   perform t.be('service_role', null);
   r := pi_ingest_competitor('{"name":"Zorblax Cayenne Links","manufacturer":"Zorblax","url":"https://zorb.example/shop/cayenne-new","basis":"full_page"}');
@@ -267,7 +302,7 @@ begin
   create temp table proofs (label text, ev uuid, expect text) on commit drop;
   grant all on proofs to authenticated, service_role;
   insert into proofs values
-    ('old evidence', t.id('a_ev'), 'PI_PROOF: the evidence is older'),
+    ('old evidence', t.id('a_ev'), 'PI_PROOF: (the evidence is older|the page was fetched before)'),
     ('same site', (t.evidence('https://zorb.example/other-page', body)->>'evidence_id')::uuid, 'PI_PROOF: the evidence is not from an independent site'),
     ('marketplace', (t.evidence('https://www.ebay.co.uk/itm/1', body)->>'evidence_id')::uuid, 'PI_PROOF: a marketplace'),
     ('not a full page', (t.evidence('https://snip.example/z', body, '{"basis":"search_snippet"}')->>'evidence_id')::uuid, 'PI_PROOF: the evidence was not read from a full page'),
@@ -281,10 +316,10 @@ begin
   insert into pi_evidence (source_id, evidence_type, claim, confidence, extracted) values ((select source_id from pi_evidence where id = good), 'retailer', 'typed by hand ' || body, 100, '{"basis":"full_page","component":"link_rod","fields":{"identity":{"status":"verified"}}}') returning id into bad;
   insert into proofs values ('admin-inserted page record', bad, 'PI_PROOF: the evidence was not collected by research');
   for x in select * from proofs loop
-    perform t.refused(format('select pi_resolve_competitor_dispute(%L)', jsonb_build_object('dispute_id', t.id('dis'), 'evidence_id', x.ev, 'component', 'link_rod', 'note', 'checked the page by hand')), x.expect, 'release refused: ' || x.label);
+    perform t.denied(format('select pi_resolve_competitor_dispute(%L)', jsonb_build_object('dispute_id', t.id('dis'), 'evidence_id', x.ev, 'component', 'link_rod', 'note', 'checked the page by hand')), x.expect, 'release refused: ' || x.label);
   end loop;
-  perform t.refused(format('select pi_resolve_competitor_dispute(%L)', jsonb_build_object('dispute_id', t.id('dis'), 'evidence_id', good, 'component', 'link_rod', 'note', E'\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n')), 'PI_REASON', 'newline-only reason');
-  perform t.refused(format('select pi_resolve_competitor_dispute(%L)', jsonb_build_object('dispute_id', t.id('dis'), 'evidence_id', good, 'component', 'link_rod', 'note', 'aaaaaaaaaaaaaaaaaaaaaaaa')), 'PI_REASON', 'filler reason');
+  perform t.denied(format('select pi_resolve_competitor_dispute(%L)', jsonb_build_object('dispute_id', t.id('dis'), 'evidence_id', good, 'component', 'link_rod', 'note', E'\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n')), 'PI_REASON', 'newline-only reason');
+  perform t.denied(format('select pi_resolve_competitor_dispute(%L)', jsonb_build_object('dispute_id', t.id('dis'), 'evidence_id', good, 'component', 'link_rod', 'note', 'aaaaaaaaaaaaaaaaaaaaaaaa')), 'PI_REASON', 'filler reason');
   perform pi_resolve_competitor_dispute(jsonb_build_object('dispute_id', t.id('dis'), 'evidence_id', good, 'component', 'link_rod', 'note', 'independent shop page shows the rod'));
   perform t.be('owner', null);
   perform t.eq((select concat_ws('|', component, coalesce(price::text, 'none')) from pi_competitor_products where id = a), 'link_rod|none', 'authorised release sets the type and leaves the withdrawn price out');
@@ -302,7 +337,7 @@ begin
   fit_bad := (t.evidence('https://fit1.example/q', 'Quennel A8 D4 links')->>'evidence_id')::uuid;
   fit_good := (t.evidence('https://fit2.example/q', 'Quennel A8 D4 links fits 2011 to 2018', '{"fitment":{"status":"verified","level":"confirmed"}}')->>'evidence_id')::uuid;
   perform t.be('authenticated', listed);
-  perform t.refused(format('select pi_release_fit_lock(%L)', jsonb_build_object('lock_id', t.id('lock'), 'evidence_id', fit_bad, 'note', 'checked the model years')), 'PI_PROOF: the evidence does not confirm the fitment', 'release without confirmed fitment');
+  perform t.denied(format('select pi_release_fit_lock(%L)', jsonb_build_object('lock_id', t.id('lock'), 'evidence_id', fit_bad, 'note', 'checked the model years')), 'PI_PROOF: the evidence does not confirm the fitment', 'release without confirmed fitment');
   perform pi_release_fit_lock(jsonb_build_object('lock_id', t.id('lock'), 'evidence_id', fit_good, 'note', 'shop page lists these model years'));
   perform t.be('service_role', null);
   perform pi_ingest_competitor(jsonb_build_object('name', 'Quennel A8 D4 Lowering Links', 'url', 'https://quen.example/suspension/a8-links', 'applicability', 'confirmed', 'basis', 'full_page'));
@@ -310,4 +345,81 @@ begin
   perform t.eq((select applicability from pi_competitor_products where id = b), 'confirmed', 'after an authorised release research can raise the fit');
   perform t.eq((select (evidence_id = fit_good and evidence_snapshot is not null and reviewer_id = listed::uuid)::text from pi_competitor_fit_releases), 'true', 'the release records approver and evidence');
   raise notice 'ALL PROTECTION TESTS PASSED';
+end $$;
+
+-- ===== provenance: page-fetch record, alteration, fabrication; relationships =====
+do $$
+declare listed text := '00000000-0000-0000-0000-0000000000a2'; b uuid := t.id('b'); e jsonb; c uuid; note uuid; dis uuid; ev uuid; body text := 'Provtest Cayenne Lowering Links adjustable rod'; base jsonb;
+begin
+  perform t.step();
+  perform t.be('service_role', null);
+  e := t.evidence('https://prov.example/own', body);
+  c := (pi_ingest_competitor(jsonb_build_object('name', 'Provtest Cayenne Lowering Links', 'url', 'https://prov.example/own', 'component', 'link_rod', 'basis', 'full_page', 'source_id', e->>'source_id', 'evidence_id', e->>'evidence_id'))->>'id')::uuid;
+  perform t.put('c', c::text);
+  perform t.be('owner', null);
+  note := (pi_ingest_evidence(jsonb_build_object('evidence_type', 'manual_note', 'confidence', 0, 'claim', 'CORRECTION ' || c, 'extracted', jsonb_build_object('correction_of', c)))->>'id')::uuid;
+  insert into pi_competitor_disputes (competitor_product_id, correction_evidence_id, historical_evidence_id, original_source_id, reason) values (c, note, (e->>'evidence_id')::uuid, (e->>'source_id')::uuid, 'price_other_product') returning id into dis;
+  perform t.put('dis2', dis::text);
+  -- an old fetch, dated before the dispute
+  perform t.be('service_role', null);
+  e := t.evidence('https://old.example/p', body);
+  perform t.be('owner', null);
+  alter table pi_page_fetches disable trigger user;
+  update pi_page_fetches set retrieved_at = now() - interval '1 day' where url = 'https://old.example/p';
+  alter table pi_page_fetches enable trigger user;
+  perform t.put('p_old', e->>'evidence_id');
+end $$;
+do $$
+declare listed text := '00000000-0000-0000-0000-0000000000a2'; c uuid := t.id('c'); body text := 'Provtest Cayenne Lowering Links adjustable rod'; x record; ev uuid;
+begin
+  perform t.step();
+  create temp table prov (label text, ev uuid, expect text) on commit drop; grant all on prov to authenticated, service_role;
+  perform t.be('service_role', null);
+  insert into prov values
+    ('no page-fetch record', (t.evidence('https://nofetch.example/p', body, '{"fetch":"no"}')->>'evidence_id')::uuid, 'PI_PROOF: there is no page-fetch record'),
+    ('quotation not in the fetched page', (t.evidence('https://quote.example/p', body, '{"page":"a page about floor mats"}')->>'evidence_id')::uuid, 'PI_PROOF: the quotation is not in the fetched page'),
+    ('page fetched before the dispute', t.id('p_old'), 'PI_PROOF: the (page was fetched before|evidence is older)');
+  ev := (t.evidence('https://alter.example/p', body)->>'evidence_id')::uuid;
+  perform t.be('owner', null);
+  update pi_evidence set quote = 'Provtest Cayenne Lowering Links' where id = ev;
+  insert into prov values ('altered after capture (by the database owner)', ev, 'PI_PROOF: the evidence was altered');
+  perform t.be('authenticated', listed);
+  for x in select * from prov loop
+    perform t.denied(format('select pi_resolve_competitor_dispute(%L)', jsonb_build_object('dispute_id', t.id('dis2'), 'evidence_id', x.ev, 'component', 'link_rod', 'note', 'checked the page by hand')), x.expect, 'release refused: ' || x.label);
+  end loop;
+  -- fabrication paths
+  perform t.refused('select pi_record_fetch(''{}'')', 'permission denied for function', 'an admin cannot record a page fetch');
+  perform t.refused('insert into pi_page_fetches (job_id, step_id, project_id, url, http_status, page_text) values (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), ''x'', 200, ''x'')', 'permission denied for table', 'an admin cannot insert a page fetch');
+  perform t.be('service_role', null);
+  perform t.refused('insert into pi_page_fetches (job_id, step_id, project_id, url, http_status, page_text) values (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), ''x'', 200, ''x'')', 'permission denied for table', 'the research key cannot insert a page fetch directly');
+  perform t.refused('insert into pi_engine_evidence (evidence_id, content_hash) values (gen_random_uuid(), ''x'')', 'permission denied for table', 'the research key cannot mark evidence directly');
+  perform t.refused(format('select pi_record_fetch(%L)', jsonb_build_object('step_id', gen_random_uuid(), 'url', 'https://x.example', 'http_status', 200, 'page_text', 'x')), 'PI_FETCH: no running', 'no fetch record outside a running step');
+  perform t.refused(format('select pi_record_fetch(%L)', jsonb_build_object('step_id', t.id('step'), 'url', 'https://x.example', 'http_status', 403, 'page_text', 'blocked')), 'PI_FETCH: no page', 'a blocked page is not a fetch');
+
+  -- relationships
+  perform t.unchanged(format('select pi_ingest_competitor(%L)', jsonb_build_object('name', 'Quennel A8 D4 Lowering Links', 'url', 'https://quen.example/suspension/a8-links', 'basis', 'full_page', 'evidence_id', t.id('u_ev'))),
+    format('select evidence_id::text || source_id::text from pi_competitor_products where id = %L', t.id('b')), 'research cannot replace the original evidence of a held record');
+  perform t.be('authenticated', listed);
+  perform t.refused(format('update pi_competitor_products set evidence_id = %L where id = %L', t.id('u_ev'), t.id('b')), 'PI_PROTECTED', 'admin cannot reassign the evidence of a held record');
+  perform t.refused(format('update pi_competitor_products set source_id = null where id = %L', t.id('b')), 'PI_PROTECTED', 'admin cannot detach its source');
+  perform t.refused(format('delete from pi_sources where id = %L', t.id('a_src')), 'PI_RELATION|violates foreign key', 'a kept source cannot be deleted');
+  perform t.refused(format('delete from pi_manufacturers where id = (select manufacturer_id from pi_competitor_products where id = %L)', t.id('b')), 'PI_RELATION', 'the maker of a protected record cannot be deleted');
+  perform t.be('owner', null);
+  perform t.refused(format('delete from pi_sources where id = %L', t.id('a_src')), 'PI_RELATION|violates foreign key', 'not even the database owner deletes a kept source');
+  perform t.eq((select count(*)::text from pi_evidence where extracted->>'correction_of' = t.id('a')::text), '1', 'the correction note is still attached');
+  perform pi_ingest_competitor_link(jsonb_build_object('a_id', t.id('a'), 'b_id', t.id('u'), 'relation', 'appears_similar', 'basis', 'test'));
+  perform t.be('authenticated', listed);
+  perform t.refused(format('delete from pi_competitor_links where a_id = %L or b_id = %L', t.id('a'), t.id('a')), 'PI_LINKS', 'a comparison link of a protected record cannot be removed');
+  perform t.be('service_role', null);
+  perform t.refused(format('delete from pi_competitor_links where a_id = %L or b_id = %L', t.id('a'), t.id('a')), 'permission denied|NOT REFUSED, 0', 'research cannot remove it either');
+  perform t.be('owner', null);
+  perform t.eq((select count(*)::text from pi_competitor_links where t.id('a') in (a_id, b_id)), '1', 'the comparison link is still there');
+
+  -- trust boundary, stated honestly: a key holder with a running step CAN make evidence that passes
+  perform t.be('service_role', null);
+  ev := (t.evidence('https://made-up.example/p', body)->>'evidence_id')::uuid;
+  perform t.be('authenticated', listed);
+  perform t.eq(pi_resolve_competitor_dispute(jsonb_build_object('dispute_id', t.id('dis2'), 'evidence_id', ev, 'component', 'link_rod', 'note', 'documents the known limit'))->>'ok', 'true', 'KNOWN LIMIT: fabrication with the research key is not detectable in the database');
+  perform t.be('owner', null);
+  raise notice 'ALL PROVENANCE TESTS PASSED';
 end $$;
