@@ -12,7 +12,8 @@ import { categoryFor, SYSTEM_PROMPT } from './categories.ts';
 import type { VehicleQuery } from './categories.ts';
 import { candidatePairs, compareParts } from './crossref.ts';
 import type { PartView } from './crossref.ts';
-import { priceFromQuote, similarity } from './competitor.ts';
+import { similarity } from './competitor.ts';
+import { fitmentField, priceField, partNumberProblem, nameInQuote } from './competitorfields.ts';
 import { evaluate } from './opportunity.ts';
 import type { OppInputs } from './opportunity.ts';
 import { isTgkOwned } from './exclusions.ts';
@@ -244,9 +245,10 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   const st = await search(ctx, c, cfg.competitorPrompt(inp.vehicle));
   const parsed = parseFindings(st.text);
   const noStructure = parsed === null && st.results.length > 0;          // searched, but no usable json: never read as "no competitors"
-  const { accepted, rejected } = checkFindings(parsed ?? [], st);
+  // The product quotation is the finding's quote; fitment and price carry their own quotations.
+  const { accepted, rejected } = checkFindings((parsed ?? []).map((f) => ({ ...f, quote: f?.identity_quote ?? f?.quote })), st);
   const pv = await verifyPages(ctx, accepted);
-  const target = targetOf(inp.vehicle);
+  const target = targetOf(inp.vehicle); const fields: unknown[] = [];
   const ids: { id: string; dims: Record<string, any> }[] = []; let unverified = 0, droppedPrices = 0, ingested = 0, priceChanges = 0, excludedTgk = 0, linked = 0, preservedC = 0; const tierRows: { basis?: string | null }[] = []; const leads: unknown[] = [];
   const classes: Record<string, number> = { link_rod: 0, sensor_with_link: 0, unknown: 0 };
   for (const a of accepted) {
@@ -267,24 +269,37 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
       const rel = assessSource({ url: a.sourceUrl, title: a.page?.title ?? null }, a.quote, target);
       if (!rel.ok) { rejected.push({ finding: f, reason: `irrelevant source: ${rel.reason}` }); continue; }
     }
+    const pnBad = partNumberProblem(f.part_number, a.quote);
+    if (pnBad) { rejected.push({ finding: f, reason: pnBad }); continue; }
     // Only a verified genuine link counts as a competitor. A sensor assembly, or a product whose class cannot be proven, is recorded for traceability but is restricted: no price, no dimensions, no fitment link.
     const genuine = component === 'link_rod' || !cfg.functionField;
     const trusted: string | null = await call(ctx.db, 'pi_trusted_domain', { domain: a.domain });
     const etype = evidenceTypeFor(a.mode, trusted, 'retailer');
-    const fit = target && genuine ? assessApplicability(a.page?.text, f.part_number ?? null, target, { fullPage: verified }) : null;
+    const pageText = a.page?.status === 'full_page' ? a.page.text : null;
+    const identity = { status: verified && nameInQuote(String(f.name), a.quote) ? 'verified' : 'rejected', quote: a.quote.slice(0, 500), part_number: verified ? f.part_number ?? null : null,
+      reason: !verified ? (pageText == null ? 'the page was not read' : matchQuote(a.quote, pageText).reason) : nameInQuote(String(f.name), a.quote) ? null : 'the quotation does not name this product',
+      manufacturer: f.manufacturer && nameInQuote(String(f.manufacturer), `${a.quote} ${a.page?.title ?? ''} ${a.domain}`) ? String(f.manufacturer) : null, seller: a.domain, url: a.sourceUrl };
+    const known = identity.status === 'verified';
+    const fitment = fitmentField(f.fitment_quote, pageText, a.quote, f.part_number ?? null, target);
+    const priced = priceField(f.price, f.currency, f.price_quote, pageText, a.quote, f.part_number ?? null, a.sourceUrl, a.page?.retrieved_at ?? null);
+    // Fitment is confirmed only if the existing page rule AND the fitment quotation both say so.
+    const byPage = target && genuine ? assessApplicability(pageText, f.part_number ?? null, target, { fullPage: verified }) : null;
+    const fit = byPage && byPage.level === 'confirmed' && !(fitment.status === 'verified' && fitment.level === 'confirmed')
+      ? { level: 'family_only' as const, reason: 'the page names the vehicle near the part number, but no verified fitment quotation confirms it', passage: byPage.passage } : byPage;
     const src = await call(ctx.db, 'pi_ingest_source', { url: a.sourceUrl, title: a.page?.title ?? undefined, http_status: a.page?.http_status ?? undefined, source_type: sourceType(etype, 'retailer') });
     const conf = Math.min(confidenceFor(a.mode, etype, f.confidence), genuine ? 100 : UNKNOWN_COMPONENT_CAP);
     const ev = await call(ctx.db, 'pi_ingest_evidence', { source_id: src.id, project_id: c.project.id, evidence_type: etype, claim: `competitor listing: ${f.name}`, quote: a.quote, confidence: conf,
-      extracted: { mode: a.mode, component, ...provenance(a, fit ? { applicability: fit.level, applicability_reason: fit.reason, applicability_passage: fit.passage } : { applicability: 'ambiguous', applicability_reason: 'not a verified lowering link, so fitment is not assessed' }) } });
-    const price = verified && genuine ? priceFromQuote(f.price, a.quote) : null;
+      extracted: { mode: a.mode, component, fields: { identity, fitment, price: priced }, ...provenance(a, fit ? { applicability: fit.level, applicability_reason: fit.reason, applicability_passage: fit.passage } : { applicability: 'ambiguous', applicability_reason: 'not a verified lowering link, so fitment is not assessed' }) } });
+    const price = known && genuine && priced.status === 'verified' ? priced.amount : null;
+    fields.push({ url: a.sourceUrl, name: String(f.name), component, identity, fitment, price: priced, price_stored: price != null });
     if (f.price != null && price == null) droppedPrices++;
     const dims: Record<string, any> = {};
     if (verified && genuine) for (const [k, val] of Object.entries(f.dimensions ?? {})) { if (typeof val === 'number' && numberInQuote(val, a.quote)) dims[k] = val; else if (typeof val === 'string' && alnum(a.quote).includes(alnum(val))) dims[k] = val; }
-    const comp = await call(ctx.db, 'pi_ingest_competitor', { name: String(f.name), manufacturer: f.manufacturer ?? null, part_number: f.part_number ?? null, url: a.sourceUrl, price, currency: f.currency ?? 'USD',
-      claimed_fitment: verified && genuine ? f.claimed_fitment ?? null : null, adjustability: verified && genuine ? f.adjustability ?? null : null, materials: verified && genuine ? f.materials ?? null : null, dimensions: dims,
+    const comp = await call(ctx.db, 'pi_ingest_competitor', { name: String(f.name), manufacturer: f.manufacturer ?? null, part_number: f.part_number ?? null, url: a.sourceUrl, price, currency: price != null ? priced.currency : null,
+      claimed_fitment: known && genuine && fitment.status === 'verified' ? fitment.quote : null, adjustability: verified && genuine ? f.adjustability ?? null : null, materials: verified && genuine ? f.materials ?? null : null, dimensions: dims,
       source_id: src.id, project_id: c.project.id, component, applicability: fit?.level ?? 'ambiguous', evidence_id: ev.id, basis: a.basis,
-      vehicle_ids: verified && genuine && fit?.level === 'confirmed' ? [inp.vehicle_id] : [] });
-    if (verified && genuine && fit?.level === 'confirmed') linked++;
+      vehicle_ids: known && genuine && fit?.level === 'confirmed' ? [inp.vehicle_id] : [] });
+    if (known && genuine && fit?.level === 'confirmed') linked++;
     if (comp.price_changed) priceChanges++;
     if (comp.preserved_classification) preservedC++;
     tierRows.push({ basis: a.basis });
@@ -299,7 +314,7 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   await call(ctx.db, 'pi_record_coverage', { vehicle_id: inp.vehicle_id, topic: 'competitors', outcome, project_id: c.project.id });
   if (outcome === 'search_failed') fail('search_failed', 'competitor search failed: ' + st.errors.join(','));
   if (outcome === 'source_unavailable') fail('source_unavailable', 'search service unavailable', 120);
-  return { outcome, output: { outcome, unverified_leads: leads, discovered_urls: discovered(st), competitors: ingested, linked_to_target: linked, components: classes, preserved_classification: preservedC, evidence_tiers: tierCounts(tierRows, st.results.length), evidence_basis: pv.basisCounts, pages_checked: pv.pages, excluded_tgk: excludedTgk, price_changes: priceChanges, dropped_prices: droppedPrices, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), search_errors: st.errors } };
+  return { outcome, output: { outcome, fields, unverified_leads: leads, discovered_urls: discovered(st), competitors: ingested, linked_to_target: linked, components: classes, preserved_classification: preservedC, evidence_tiers: tierCounts(tierRows, st.results.length), evidence_basis: pv.basisCounts, pages_checked: pv.pages, excluded_tgk: excludedTgk, price_changes: priceChanges, dropped_prices: droppedPrices, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), search_errors: st.errors } };
 }
 
 // ------------------------------------------------------------------------------------------------ cross-reference

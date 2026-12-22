@@ -1,0 +1,92 @@
+// A competitor listing makes three separate claims: what the product is, what it fits and what it costs. Each needs its own quotation that is on
+// the fetched page, and none of them establishes another. Quotations may come from different sections of the same page; they are never joined.
+import { matchQuote, NEGATION_RE, OTHER_SECTION_RE, partNumberLike, hasExactNumber } from './quotematch.ts';
+import { priceFromQuote } from './competitor.ts';
+import { assessApplicability } from './applicability.ts';
+import type { Applicability, Target } from './applicability.ts';
+import { targetTokens } from './relevance.ts';
+
+const BEFORE = 700, AFTER = 5000;   // how far from the product's own wording a price may sit
+export type FieldStatus = 'verified' | 'rejected' | 'not_reported';
+export interface IdentityField { status: FieldStatus; quote: string | null; reason: string | null; part_number: string | null; manufacturer: string | null; seller: string; url: string }
+export interface FitmentField { status: FieldStatus; quote: string | null; reason: string | null; level: Applicability | null }
+export interface PriceField { status: FieldStatus; quote: string | null; reason: string | null; amount: number | null; currency: string | null; url: string; collected_at: string | null }
+
+const words = (s: string) => s.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+/** Most of the reported name must be the page's own words. */
+export function nameInQuote(name: string, quote: string): boolean {
+  const q = new Set(words(quote)); const n = words(name); return n.length > 0 && n.filter((w) => q.has(w)).length / n.length >= 0.6;
+}
+/** The exact part number, suffix included, must be in the identity quotation. */
+export const partNumberProblem = (partNumber: unknown, quote: string): string | null =>
+  partNumber && !hasExactNumber(quote, String(partNumber)) ? `part number ${partNumber} is missing from the product quotation or does not match it exactly` : null;
+
+/** The other quotation must belong to the same product: no related-products section and no other part number in between. */
+function otherProduct(page: string, a: { start: number; end: number }, b: { start: number; end: number }, own: string): string | null {
+  const between = a.end <= b.start ? page.slice(a.end, b.start) : page.slice(b.end, Math.max(b.end, a.start));
+  if (OTHER_SECTION_RE.test(between) || OTHER_SECTION_RE.test(page.slice(0, b.start).slice(-80))) return 'it sits in a related or recommended products section';
+  const mine = new Set(words(own));
+  if (words(between).some((w) => partNumberLike(w) && !mine.has(w))) return 'another part number sits between it and the product';
+  return null;
+}
+
+export function fitmentField(quote: unknown, page: string | null, identityQuote: string, partNumber: string | null, target: Target | null): FitmentField {
+  const out = (status: FieldStatus, reason: string | null, level: Applicability | null = null): FitmentField => ({ status, quote: typeof quote === 'string' ? quote.slice(0, 500) : null, reason, level });
+  if (typeof quote !== 'string' || !quote.trim()) return out('not_reported', 'no vehicle application was quoted');
+  if (page == null) return out('rejected', 'the page was not read, so the quotation cannot be checked');
+  const m = matchQuote(quote, page); if (!m.ok) return out('rejected', m.reason);
+  if (NEGATION_RE.test(quote) || NEGATION_RE.test(page.slice(Math.max(0, m.start - 40), m.start))) return out('rejected', 'the wording excludes a vehicle, so it cannot be read as fitment');
+  const id = matchQuote(identityQuote, page);
+  if (!id.ok) return out('rejected', 'the product itself was not confirmed on the page');
+  const other = otherProduct(page, id, m, `${identityQuote} ${partNumber ?? ''}`); if (other) return out('rejected', other);
+  if (!target?.model) return out('verified', null);
+  const q = new Set(words(quote));
+  if (![...targetTokens(target)].some((t) => q.has(t))) return out('rejected', `the quotation does not name the ${target.model}`);
+  const a = assessApplicability(quote, partNumber, target, { fullPage: true, wholeText: true });
+  return out('verified', null, a.level);
+}
+
+const AMOUNT = /(?:us\$|ca\$|au\$|c\$|a\$|\$|€|£|\b(?:usd|cad|aud|gbp|eur)\b)\s?(\d+(?:\.\d{1,2})?)|(?<![\d.])(\d+\.\d{2})(?![\d.])/gi;
+const CODES: [RegExp, string][] = [[/£|\bgbp\b/i, 'GBP'], [/€|\beur\b/i, 'EUR'], [/us\$|\busd\b/i, 'USD'], [/ca\$|(?<![a-z])c\$|\bcad\b/i, 'CAD'], [/au\$|(?<![a-z])a\$|\baud\b/i, 'AUD']];
+/** The currency as printed next to the amount on the page. A bare "$" does not say which dollar, so it proves nothing. */
+export function currencyOnPage(segment: string, amount: number): string | null {
+  const s = segment.replace(/(\d),(?=\d{3})/g, '$1');
+  for (const f of [amount.toFixed(2), String(amount)]) {
+    const m = new RegExp(`(^|[^0-9.])(${f.replace('.', '\\.')})(?![0-9]|\\.[0-9])`).exec(s); if (!m) continue;
+    const at = m.index + m[1].length, near = s.slice(Math.max(0, at - 5), at) + ' ' + s.slice(at + f.length, at + f.length + 5);
+    const hit = CODES.filter(([re]) => re.test(near)).map(([, c]) => c);
+    return hit.length === 1 ? hit[0] : null;   // nothing beside the amount: see pageCurrency
+  }
+  return null;
+}
+
+/** A bare "$" counts only when the same page names exactly one dollar currency somewhere; several, or none, proves nothing. */
+export function pageDollar(page: string): string | null {
+  const hit = ['USD', 'CAD', 'AUD', 'NZD'].filter((c) => new RegExp(`(?<![A-Za-z])${c}(?![A-Za-z])`).test(page));
+  return hit.length === 1 ? hit[0] : null;
+}
+
+export function priceField(price: unknown, claimedCurrency: unknown, quote: unknown, page: string | null, identityQuote: string, partNumber: string | null, url: string, collected: string | null): PriceField {
+  const q = typeof quote === 'string' ? quote.trim() : '';
+  const out = (status: FieldStatus, reason: string | null, amount: number | null = null, currency: string | null = null): PriceField => ({ status, quote: q.slice(0, 300) || null, reason, amount, currency, url, collected_at: collected });
+  if (price == null || price === '') return out('not_reported', 'no price was reported');
+  if (!q) return out('rejected', 'no quotation supports the price');
+  if (page == null) return out('rejected', 'the page was not read; a search excerpt never proves a price');
+  if (/\.{3}|\u2026/.test(q)) return out('rejected', 'a price quotation must be one unbroken passage');
+  const m = matchQuote(q, page, 5); if (!m.ok) return out('rejected', m.reason);
+  const n = priceFromQuote(price, q); if (n == null) return out('rejected', 'the quotation does not show this price');
+  const flat = q.replace(/(\d),(?=\d{3})/g, '$1');
+  const amounts = [...flat.matchAll(AMOUNT)].map((x) => ({ v: Number(x[1] ?? x[2]), at: x.index! }));
+  if (/\b(from|starting at|as low as)\b/i.test(flat)) return out('rejected', 'a "from" price is not the price of a particular product');
+  if (new Set(amounts.map((x) => x.v)).size > 1 && !amounts.some((x) => x.v === n && /(sale|current|now|your)\b[^\d]{0,20}$/i.test(flat.slice(0, x.at))))
+    return out('rejected', 'the quotation shows several prices and does not say which one is current');
+  const id = matchQuote(identityQuote, page);
+  if (!id.ok) return out('rejected', 'the product itself was not confirmed on the page');
+  if (m.start < id.start - BEFORE || m.start > id.end + AFTER) return out('rejected', 'the price is too far from the product on the page');
+  const other = otherProduct(page, id, m, `${identityQuote} ${partNumber ?? ''}`); if (other) return out('rejected', other);
+  const near = page.slice(Math.max(0, m.start - 6), m.end + 6);
+  const currency = currencyOnPage(near, n) ?? (near.includes('$') ? pageDollar(page) : null);
+  if (!currency) return out('rejected', 'the page does not state the currency beside this price', n, null);
+  if (claimedCurrency && String(claimedCurrency).toUpperCase() !== currency) return out('rejected', `the reported currency ${claimedCurrency} does not match the page (${currency})`, n, null);
+  return out('verified', null, n, currency);
+}

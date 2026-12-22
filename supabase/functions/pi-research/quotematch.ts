@@ -6,10 +6,10 @@ const MAX_SPAN = 700;     // first to last piece
 interface Tok { t: string; start: number; end: number }
 const tokens = (s: string): Tok[] => [...s.toLowerCase().matchAll(/[\p{L}\p{N}]+(?:[.,][\p{N}]+[\p{L}\p{N}]*)*/gu)].map((m) => ({ t: m[0], start: m.index!, end: m.index! + m[0].length }));
 
-const NEGATION_RE = /\b(not|no|never|without|except|excluding|exclude[sd]?|cannot|doesn|isn|won|discontinued)\b|\bw\/o\b|\bn\/a\b/i;
-const OTHER_SECTION_RE = /related (products|items)|you (may|might) also|customers (also|who)|similar (products|items)|recently viewed|frequently bought|more from/i;
+export const NEGATION_RE = /\b(not|no|never|without|except|excluding|exclude[sd]?|cannot|doesn|isn|won|discontinued)\b|\bw\/o\b|\bn\/a\b/i;
+export const OTHER_SECTION_RE = /related (products|items)|you (may|might) also|customers (also|who)|similar (products|items)|recently viewed|frequently bought|more from/i;
 const MONEY_RE = /(?:[$€£]|\b(?:usd|eur|gbp)\b)\s?\d/i;
-const partNumberLike = (t: string) => t.length >= 7 && (t.match(/\d/g)?.length ?? 0) >= 5;
+export const partNumberLike = (t: string) => t.length >= 7 && (t.match(/\d/g)?.length ?? 0) >= 5;
 
 function gapProblem(gap: string, quoteWords: Set<string>, nextPiece: string): string | null {
   if (gap.length > MAX_GAP) return 'the pieces are too far apart on the page';
@@ -23,9 +23,10 @@ function gapProblem(gap: string, quoteWords: Set<string>, nextPiece: string): st
 export interface QuoteMatch { ok: boolean; start: number; end: number; reason: string | null }
 const no = (reason: string): QuoteMatch => ({ ok: false, start: -1, end: -1, reason });
 
-export function matchQuote(quote: string, pageText: string): QuoteMatch {
+/** minChars is lowered only for a price line, which is short by nature and is then held next to its product. */
+export function matchQuote(quote: string, pageText: string, minChars = 12): QuoteMatch {
   const pieces = quote.split(/\[?\s*(?:\.{3,}|\u2026)\s*\]?/).map((raw) => ({ raw, toks: tokens(raw).map((x) => x.t) })).filter((p) => p.toks.length);
-  if (!pieces.some((p) => p.toks.join(' ').length >= 12)) return no('the quote is too short to check');
+  if (!pieces.some((p) => p.toks.join(' ').length >= minChars)) return no('the quote is too short to check');
   if (pieces.length > 1 && pieces.some((p) => p.toks.length < 2 && !/\d/.test(p.toks[0]))) return no('a piece of the quote is a single word');
   const page = tokens(pageText);
   const at = new Map<string, number[]>(); page.forEach((x, i) => { const l = at.get(x.t); if (l) l.push(i); else at.set(x.t, [i]); });

@@ -144,8 +144,8 @@ const A8_PAGE = 'Rear level sensor link rod 4H0 941 310 C for Audi A8 D4 2010-20
 const f = (o: Record<string, unknown>) => ({ part_kind: 'oem', manufacturer: 'Audi', position: 'rear', link_function: 'ride_height_sensor', component: 'link_rod', specs: {}, source_kind: 'retailer', ...o });
 const Q7F = f({ part_number: '4M0 616 571 B', source_url: U.q7, quote: 'rear height sensor link rod 4M0 616 571 B for Audi Q7 4M 2016-2019' });
 const A8F = f({ part_number: '4H0 941 310 C', source_url: U.a8, quote: 'Rear level sensor link rod 4H0 941 310 C for Audi A8 D4 2010-2017' });
-const RIVAL = { name: 'Racingline Q7 links', manufacturer: 'Racingline', part_number: 'RLQ74M01', price: 199, currency: 'USD', component: 'link_rod', link_function: 'ride_height_sensor', source_url: U.rival, quote: 'RLQ74M01 lowering link rods for Audi Q7 4M 2016-2019 adjustable, $199.00' };
-const RIVAL_PAGE = 'Racingline RLQ74M01 lowering link rods for Audi Q7 4M 2016-2019 adjustable, $199.00 add to cart' + LONG;
+const RIVAL = { name: 'Racingline Q7 links', manufacturer: 'Racingline', part_number: 'RLQ74M01', price: 199, currency: 'USD', component: 'link_rod', link_function: 'ride_height_sensor', source_url: U.rival, quote: 'Racingline RLQ74M01 lowering link rods for Audi Q7 4M', fitment_quote: 'for Audi Q7 4M 2016-2019', price_quote: '$199.00 USD' };
+const RIVAL_PAGE = 'Racingline RLQ74M01 lowering link rods for Audi Q7 4M 2016-2019 adjustable, $199.00 USD add to cart' + LONG;
 const SENSOR = { name: 'Q7 level sensor with linkages', manufacturer: 'Acme', part_number: '4M0907503', price: 99, component: 'link_rod', link_function: 'ride_height_sensor', source_url: U.sensor, quote: 'Level sensor with linkages 4M0907503 for Audi Q7 4M price $99.00' };
 const SENSOR_PAGE = 'Level sensor with linkages 4M0907503 for Audi Q7 4M price $99.00' + LONG;
 const NEM = { name: 'Nemesis Q7 links', price: 150, component: 'link_rod', link_function: 'ride_height_sensor', source_url: U.nem, quote: 'Nemesis lowering link rods 4M0616999 Audi Q7 4M $150.00' };

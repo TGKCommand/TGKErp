@@ -1,7 +1,7 @@
 // Exact part-number research: query variants, source tiering and the plain-language "what is still not established" list. Pure functions; no I/O.
 // A source tier is a LABEL for the reader. It never verifies anything and never changes confidence.
 import { isMarketplace } from './marketplace.ts';
-import { hasExactNumber } from './quotematch.ts';
+import { hasExactNumber, matchQuote } from './quotematch.ts';
 import { alnum, headlightFields, isHeadlightText, numberInQuote } from './anthropic.ts';
 import type { Checked, SearchState } from './anthropic.ts';
 import type { VehicleQuery } from './categories.ts';
@@ -43,7 +43,18 @@ export function sourceTier(domain: string, trusted: string | null, quoteOnPage: 
 
 export interface Note {
   url: string; domain: string; tier: Tier; quote: string; quote_on_page: boolean; designation: string | null; about: 'headlight_leveling' | null;
+  page_status: 'read' | 'inaccessible'; quote_problem: string | null;
   applications: string[]; dimensions: Record<string, string | number>; related_numbers: string[]; fit: string; fit_reason: string;
+}
+/** Why nothing is confirmed, saying which of the different things happened. */
+export function sourceStatus(findings: { url: string; quote_on_page: boolean; page_status: string }[]): string[] {
+  const n = (f: (x: (typeof findings)[number]) => boolean) => findings.filter(f).length;
+  const market = n((x) => isMarketplace(x.url) && x.page_status === 'read'), shut = n((x) => x.page_status !== 'read'), missing = n((x) => !isMarketplace(x.url) && x.page_status === 'read' && !x.quote_on_page);
+  const out = ['Nothing below is confirmed: these are leads only.'];
+  if (market) out.push(`Page accessible - marketplace source, retained as unverified lead (${market}).`);
+  if (shut) out.push(`Page not accessible (${shut}).`);
+  if (missing) out.push(`Page read, but the quotation was rejected: it is not on the page (${missing}).`);
+  return out;
 }
 export function buildNotes(number: string, accepted: Checked[], st: SearchState, trusted: Map<string, string | null>, target: Target | null) {
   const findings: Note[] = []; const rejected: { reason: string; source_url: string | null; part_number: string | null; name: string | null; quote: string | null }[] = [];
@@ -65,12 +76,13 @@ export function buildNotes(number: string, accepted: Checked[], st: SearchState,
     findings.push({ url: a.sourceUrl, domain: a.domain, tier: sourceTier(a.domain, trusted.get(a.domain) ?? null, onPage), quote: a.quote.slice(0, 400), quote_on_page: onPage,
       designation: inQuote(f.designation) ? String(f.designation).slice(0, 120) : null, about: lamp ? 'headlight_leveling' : null,
       applications: usable ? (Array.isArray(f.applications) ? f.applications : []).filter((x: unknown) => typeof x === 'string').slice(0, 8) : [],
-      dimensions, related_numbers: (Array.isArray(f.related_numbers) ? f.related_numbers : []).filter(inQuote).map(String).slice(0, 8), fit: fit.level, fit_reason: fit.reason });
+      dimensions, related_numbers: (Array.isArray(f.related_numbers) ? f.related_numbers : []).filter(inQuote).map(String).slice(0, 8), fit: fit.level, fit_reason: fit.reason,
+      page_status: a.page?.status === 'full_page' ? 'read' : 'inaccessible', quote_problem: onPage ? null : a.page?.status === 'full_page' ? matchQuote(a.quote, a.page.text).reason : a.page?.reason ?? null });
   }
   const notEstablished: string[] = [];
   const read = findings.filter((x) => x.quote_on_page && !isMarketplace(x.url));
   if (!findings.length) notEstablished.push('No page quoting this exact number was found.');
-  else if (!read.length) notEstablished.push('No source page could be read, so nothing below is confirmed: these are search leads only.');
+  else if (!read.length) notEstablished.push(...sourceStatus(findings));
   if (!read.some((x) => x.tier === 'official_oem')) notEstablished.push('No official manufacturer page confirmed this number.');
   if (!read.some((x) => x.designation)) notEstablished.push('What the part is called was not confirmed on a page that was read.');
   if (!read.some((x) => Object.keys(x.dimensions).length)) notEstablished.push('No page that was read states any dimension.');

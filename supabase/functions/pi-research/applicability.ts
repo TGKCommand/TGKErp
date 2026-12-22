@@ -33,13 +33,14 @@ function inSharedList(text: string, start: number, end: number): boolean {
   return /^\s*,\s*(?:Audi\s+|VW\s+|Porsche\s+|Bentley\s+|Lamborghini\s+)?(?:[A-Z]{1,2}\d{1,2}\b|Q\d\b|[A-Z][a-z]{3,}\b)(?!\s*,?\s*(?:19|20)\d{2})/.test(after);
 }
 
-export function assessApplicability(pageText: string | null | undefined, partNumber: string | null | undefined, target: Target, opts: { fullPage: boolean }): Assessment {
+export function assessApplicability(pageText: string | null | undefined, partNumber: string | null | undefined, target: Target, opts: { fullPage: boolean; wholeText?: boolean }): Assessment {
   if (!opts.fullPage || !pageText) return { level: 'ambiguous', reason: 'the page text was not retrieved, so fitment is unsupported', passage: null };
   const text = pageText;
   const modelRe = edge(target.model); const chassisRe = target.chassis_code ? edge(target.chassis_code) : null;
   const pn = partNumber ? pnRegex(partNumber) : null;
   const windows: { s: number; e: number }[] = [];
-  if (pn) for (const m of text.matchAll(pn)) windows.push({ s: Math.max(0, m.index! - WINDOW), e: Math.min(text.length, m.index! + m[0].length + WINDOW) });
+  if (opts.wholeText) windows.push({ s: 0, e: text.length });   // judging one already-verified fitment quotation on its own
+  else if (pn) for (const m of text.matchAll(pn)) windows.push({ s: Math.max(0, m.index! - WINDOW), e: Math.min(text.length, m.index! + m[0].length + WINDOW) });
   if (!windows.length) return { level: 'ambiguous', reason: partNumber ? 'the part number does not appear on the page' : 'no part number to anchor fitment to', passage: null };
   let loose: string | null = null, wrongGen: string | null = null;
   for (const w of windows) {

@@ -340,7 +340,7 @@ test('Phase 6: OEM findings - headlight pages rejected by URL, result title and 
 test('Phase 6: competitors - TGK Motorsport and Nemesis Autosport excluded; sensors and unclassified items are not lowering links; the opportunity step refuses to score thin data', async () => {
   const cf = (o: Record<string, unknown>) => ({ name: 'x', manufacturer: 'Acme', part_number: null, price: null, currency: 'USD', fits_vehicle: true, component: 'link_rod', link_function: 'ride_height_sensor', ...o });
   const rivals = [
-    cf({ name: 'Racingline Lowering Links VWR436000', manufacturer: 'Racingline', part_number: 'VWR436000', price: 199, source_url: 'https://racing.example/links', quote: 'VWR436000 Air Suspension Lowering Links, adjustable rods, $199.00' }),
+    cf({ name: 'Racingline Lowering Links VWR436000', manufacturer: 'Racingline', part_number: 'VWR436000', price: 199, source_url: 'https://racing.example/links', quote: 'VWR436000 Air Suspension Lowering Links, adjustable rods, $199.00 USD', identity_quote: 'VWR436000 Air Suspension Lowering Links', price_quote: '$199.00 USD' }),
     cf({ name: 'TGK Motorsport Lowering Links - Audi D4', manufacturer: 'TGK Motorsport', price: 249, source_url: 'https://www.nemesisautosport.com/products/tgk-motorsport-d4-lowering-links', quote: 'TGK Motorsport lowering links, direct replacement links $249.00' }),
     cf({ name: 'Nemesis Link Kit', price: 150, source_url: 'https://nemesisautosport.com/products/other-link', quote: 'Nemesis lowering link kit for Audi, price $150.00' }),
     cf({ name: 'Level sensor with linkages', price: 99, source_url: 'https://sensors.example/s1', quote: 'Level sensor with linkages 4H0941310C price $99.00' }),
