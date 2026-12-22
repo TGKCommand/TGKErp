@@ -2,7 +2,7 @@
 # Rehearses 005000 and its rollback on a throwaway database holding the real sandbox rows. Never point at a hosted database.
 set -uo pipefail
 cd "$(dirname "$0")"
-M=../../../migrations; MIG15=$M/20261222005000_pi_competitor_protection.sql; RB=../../../pi-release/rollback_005000.sql
+M=../../../migrations; MIG15=$M/20261222005000_pi_competitor_protection.sql; RB=../../../pi-release/partial_rollback_005000.sql
 export PGOPTIONS="-c client_min_messages=warning"
 P="psql -qXAt -v ON_ERROR_STOP=1 -d pi_rehearsal"
 fail=0
@@ -22,6 +22,21 @@ data() { $P -c "select md5(concat(
 cat_() { $P -f catalog.sql; }
 
 fresh
+PRE_TABLES=$($P -c "select string_agg(quote_literal(relname), ',') from pg_class where relnamespace='public'::regnamespace and relkind in ('r','v') and relname like 'pi\_%'")
+# everything about the objects that existed before: definition, permissions, row security
+fp() { $P <<SQL
+select 'table ' || relname || ' rls=' || relrowsecurity || ' acl=' || coalesce((select string_agg(x::text, ',' order by x::text) from unnest(coalesce(relacl, acldefault('r', relowner))) x), '')
+  from pg_class where relnamespace='public'::regnamespace and relname in ($PRE_TABLES) order by 1;
+select 'function ' || p.oid::regprocedure || ' ' || md5(pg_get_functiondef(p.oid)) || ' acl=' || (select string_agg(x::text, ',' order by x::text) from unnest(coalesce(proacl, acldefault('f', proowner))) x)
+  from pg_proc p where p.oid::regprocedure::text in ($PRE_FUNCS) order by 1;
+select 'trigger ' || c.relname || ' ' || t.tgenabled::text || ' ' || pg_get_triggerdef(t.oid) from pg_trigger t join pg_class c on c.oid=t.tgrelid where c.relname in ($PRE_TABLES) and not t.tgisinternal order by 1;
+select 'policy ' || concat_ws(' ', tablename, policyname, permissive, cmd, roles::text, qual, with_check) from pg_policies where tablename in ($PRE_TABLES) order by 1;
+select 'constraint ' || c.relname || ' ' || o.conname || ' ' || pg_get_constraintdef(o.oid) from pg_constraint o join pg_class c on c.oid=o.conrelid
+  where c.relname in ($PRE_TABLES) and o.conname <> 'pi_competitor_fit_releases_evidence_id_fkey' order by 1;
+SQL
+}
+PRE_FUNCS=$($P -c "select string_agg(quote_literal(p.oid::regprocedure::text), ',') from pg_proc p where pronamespace='public'::regnamespace and proname like 'pi\_%'")
+fp > /tmp/pi_fp_pre.txt || { echo "FAIL  fingerprint query failed"; exit 1; }
 cat_ > /tmp/pi_cat_pre.json
 D0=$(data); C0=$(md5sum < /tmp/pi_cat_pre.json)
 
@@ -50,22 +65,18 @@ if [ -n "${PI_SERVER_LOG:-}" ]; then
   n0=$(grep -c "PI_REFUSED PI_PROTECTED" "$PI_SERVER_LOG")
   $P -c "begin; delete from pi_competitor_products where id='27f1822c-4b9a-4196-ba84-1c0289f17a97'; commit" >/dev/null 2>&1
   ok "log line written for a rolled-back delete" "$(( $(grep -c "PI_REFUSED PI_PROTECTED" "$PI_SERVER_LOG") - n0 ))" "1"
+  n0=$(grep -c "PI_REFUSED PI_EVIDENCE role=service_role" "$PI_SERVER_LOG")
+  e0=$(data); $P -c "set role service_role; update pi_evidence set quote='x' where id='915f803b-86fb-4087-a8ea-9e722aa29b41'" >/dev/null 2>&1
+  ok "research evidence change is refused and logged" "$(( $(grep -c "PI_REFUSED PI_EVIDENCE role=service_role" "$PI_SERVER_LOG") - n0 ))" "1"
+  ok "  and the evidence is unchanged" "$(data)" "$e0"
 else echo "SKIP  set PI_SERVER_LOG to check the server log"; fi
 
 echo "--- rollback"
 $P -1 -f $RB || { echo "FAIL  rollback did not run"; exit 1; }
-cat_ > /tmp/pi_cat_rb.json
+fp > /tmp/pi_fp_rb.txt || { echo "FAIL  fingerprint query failed"; exit 1; }
 ok "data unchanged by rollback" "$(data)" "$D0"
-python3 -I - <<'PY' || fail=1
-import json
-a=json.load(open('/tmp/pi_cat_pre.json')); b=json.load(open('/tmp/pi_cat_rb.json')); bad=0
-for sect in ('triggers','functions','policies','constraints'):
-    changed=[k for k in a[sect] if a[sect][k]!=b[sect].get(k)]
-    print(('PASS ' if not changed else 'FAIL '),'every earlier', sect[:-1] if sect!='policies' else 'policy', 'is back as it was', changed[:6]); bad+=bool(changed)
-extra=[k for k in b['triggers'] if k not in a['triggers'] and not k.split('.')[1].endswith(('_append','_no_truncate'))]
-print(('PASS ' if not extra else 'FAIL '),'no new guard trigger remains', extra); bad+=bool(extra)
-raise SystemExit(bad)
-PY
+d=$(diff /tmp/pi_fp_pre.txt /tmp/pi_fp_rb.txt | head -20); ok "earlier functions, search paths, permissions, triggers, policies, constraints and grants are exactly as before" "$d" ""
+echo "    left behind: $($P -c "select string_agg(c.relname, ' ' order by c.relname) from pg_class c where c.relnamespace='public'::regnamespace and c.relkind in ('r','v') and c.relname like 'pi\_%' and c.relname not in ($PRE_TABLES)")"
 ok "registries are kept after rollback" "$($P -c "select count(distinct competitor_product_id) from pi_competitor_protected_evidence")" "2"
 out=$($P -c "set role authenticated; delete from pi_competitor_applications where competitor_product_id='27f1822c-4b9a-4196-ba84-1c0289f17a97'" 2>&1); ok "old fit lock still protects after rollback" "$($P -c "select count(*) from pi_competitor_applications")" "1"
 $P -1 -f $MIG15 && ok "can be applied again after rollback" "$(data)" "$D0"

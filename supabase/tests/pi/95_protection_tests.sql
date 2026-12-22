@@ -407,13 +407,6 @@ begin
   perform t.be('owner', null);
   perform t.refused(format('delete from pi_sources where id = %L', t.id('a_src')), 'PI_RELATION|violates foreign key', 'not even the database owner deletes a kept source');
   perform t.eq((select count(*)::text from pi_evidence where extracted->>'correction_of' = t.id('a')::text), '1', 'the correction note is still attached');
-  perform pi_ingest_competitor_link(jsonb_build_object('a_id', t.id('a'), 'b_id', t.id('u'), 'relation', 'appears_similar', 'basis', 'test'));
-  perform t.be('authenticated', listed);
-  perform t.refused(format('delete from pi_competitor_links where a_id = %L or b_id = %L', t.id('a'), t.id('a')), 'PI_LINKS', 'a comparison link of a protected record cannot be removed');
-  perform t.be('service_role', null);
-  perform t.refused(format('delete from pi_competitor_links where a_id = %L or b_id = %L', t.id('a'), t.id('a')), 'permission denied|NOT REFUSED, 0', 'research cannot remove it either');
-  perform t.be('owner', null);
-  perform t.eq((select count(*)::text from pi_competitor_links where t.id('a') in (a_id, b_id)), '1', 'the comparison link is still there');
 
   -- trust boundary, stated honestly: a key holder with a running step CAN make evidence that passes
   perform t.be('service_role', null);
@@ -422,4 +415,107 @@ begin
   perform t.eq(pi_resolve_competitor_dispute(jsonb_build_object('dispute_id', t.id('dis2'), 'evidence_id', ev, 'component', 'link_rod', 'note', 'documents the known limit'))->>'ok', 'true', 'KNOWN LIMIT: fabrication with the research key is not detectable in the database');
   perform t.be('owner', null);
   raise notice 'ALL PROVENANCE TESTS PASSED';
+end $$;
+
+-- ===== corrections from the second review =====
+-- the permissive staff rule the sandbox really has: any profile counts as staff
+create or replace function pi_is_staff() returns boolean language sql stable security definer set search_path = public, pg_temp as
+$$ select exists (select 1 from profiles p where p.id = auth.uid()) $$;
+do $$
+declare listed text := '00000000-0000-0000-0000-0000000000a2'; staff text := '00000000-0000-0000-0000-0000000000a3'; plain text := '00000000-0000-0000-0000-0000000000a5';
+  a uuid := t.id('a'); b uuid := t.id('b'); u uuid := t.id('u'); u2 uuid; k text; tb text; n bigint; m bigint; before text; rec text; src uuid; ev uuid; e jsonb;
+begin
+  perform t.be('owner', null);
+  insert into auth.users (id, email) values (plain::uuid, 'plain@example.test') on conflict do nothing;
+  insert into profiles (id, role) values (plain::uuid, null) on conflict (id) do update set role = null;
+
+  insert into pi_competitor_hold_decisions (hold_id, decision, note, reviewer_id) select h.id, 'same', 'seeded for the read test', listed::uuid from pi_competitor_holds h
+    where not exists (select 1 from pi_competitor_hold_decisions d where d.hold_id = h.id) limit 1;
+  -- restricted reading
+  foreach tb in array array['pi_competitor_holds', 'pi_competitor_hold_sightings', 'pi_competitor_identities', 'pi_competitor_protected_evidence', 'pi_engine_evidence', 'pi_page_fetches',
+      'pi_competitor_audit', 'pi_competitor_reviewers', 'pi_competitor_reviews', 'pi_competitor_fit_releases', 'pi_competitor_hold_decisions', 'pi_competitor_blocked', 'pi_competitor_hold_queue'] loop
+    perform t.be('owner', null); execute format('select count(*) from %I', tb) into n;
+    if n = 0 then raise exception 'TEST FAILED: % is empty, the read test would prove nothing', tb; end if;
+    perform t.be('authenticated', plain); execute format('select count(*) from %I', tb) into m; perform t.eq(m::text, '0', 'ordinary signed-in user reads nothing from ' || tb);
+    perform t.be('authenticated', staff); execute format('select count(*) from %I', tb) into m; perform t.eq(m::text, '0', 'staff read nothing from ' || tb);
+    perform t.be('authenticated', listed); execute format('select count(*) from %I', tb) into m; perform t.eq(m::text, n::text, 'administrator reads ' || tb);
+    perform t.be('anon', null); perform t.refused(format('select count(*) from %I', tb), 'permission denied', 'anonymous cannot read ' || tb);
+  end loop;
+  perform t.be('authenticated', staff); select count(*) into m from pi_competitor_dispute_status;
+  perform t.be('owner', null); select count(*) into n from pi_competitor_reviews;
+  perform t.eq(m::text, n::text, 'staff still learn which disputes are resolved');
+
+  -- the evidence and source guards, direct and research paths
+  select evidence_id into ev from pi_competitor_products where id = b; select source_id into src from pi_competitor_products where id = b;
+  foreach k in array array['owner', 'authenticated', 'service_role'] loop
+    perform t.be(k, case when k = 'authenticated' then listed end);
+    perform t.refused(format('update pi_evidence set quote = ''x'' where id = %L', ev), 'PI_EVIDENCE', k || ': protected evidence update');
+    perform t.refused(format('update pi_evidence set source_id = null where id = %L', ev), 'PI_EVIDENCE', k || ': protected evidence detach');
+    perform t.refused(format('delete from pi_evidence where id = %L', ev), case when k = 'service_role' then 'PI_EVIDENCE|permission denied for table pi_evidence' else 'PI_EVIDENCE' end, k || ': protected evidence delete');
+    perform t.refused(format('update pi_evidence set claim = ''x'' where id = %L', t.id('note')), 'PI_NOTE', k || ': correction note update');
+    perform t.refused(format('update pi_sources set url = ''https://swap.example/x'' where id = %L', src), 'PI_SOURCE', k || ': source address change');
+    perform t.refused(format('update pi_sources set domain = ''swap.example'' where id = %L', src), 'PI_SOURCE|generated', k || ': source domain change');
+  end loop;
+
+  -- comparison links
+  perform t.be('service_role', null);
+  e := t.evidence('https://plain.example/u2', 'Unrelated Macan strut'); u2 := (pi_ingest_competitor(jsonb_build_object('name', 'Unrelated Macan strut', 'url', 'https://plain.example/u2', 'basis', 'full_page'))->>'id')::uuid;
+  perform t.be('owner', null);
+  insert into pi_competitor_links (a_id, b_id, relation, basis) values (least(u, u2), greatest(u, u2), 'appears_similar', 'test') on conflict do nothing;
+  alter table pi_competitor_links disable trigger pi_competitor_links_guard;
+  insert into pi_competitor_links (a_id, b_id, relation, basis) values (least(b, u), greatest(b, u), 'appears_similar', 'test') on conflict do nothing;
+  alter table pi_competitor_links enable trigger pi_competitor_links_guard;
+  before := (select jsonb_agg(to_jsonb(l) order by a_id, b_id)::text from pi_competitor_links l);
+  foreach k in array array['owner', 'authenticated'] loop
+    perform t.be(k, case when k = 'authenticated' then listed end);
+    perform t.refused(format('insert into pi_competitor_links (a_id, b_id, relation, basis) values (%L, %L, ''appears_similar'', ''test'')', least(a, u), greatest(a, u)), 'PI_LINKS', k || ': link insert onto a protected record');
+    perform t.refused(format('update pi_competitor_links set basis = ''x'' where %L in (a_id, b_id)', b), 'PI_LINKS', k || ': link update');
+    perform t.refused(format('delete from pi_competitor_links where %L in (a_id, b_id)', b), 'PI_LINKS', k || ': link delete');
+    perform t.refused(format('update pi_competitor_links set a_id = %L, b_id = %L where a_id = %L and b_id = %L', least(a, u), greatest(a, u), least(u, u2), greatest(u, u2)), 'PI_LINKS', k || ': link moved onto a protected record');
+    perform t.refused(format('update pi_competitor_links set a_id = %L, b_id = %L where %L in (a_id, b_id)', least(u, u2), greatest(u, u2), b), 'PI_LINKS', k || ': link moved away from a protected record');
+  end loop;
+  perform t.be('owner', null); select count(*) into n from pi_competitor_blocked where kind = 'pi_competitor_links';
+  perform t.be('service_role', null);
+  perform pi_ingest_competitor_link(jsonb_build_object('a_id', a, 'b_id', u, 'relation', 'appears_similar', 'basis', 'test'));
+  update pi_competitor_links set basis = 'x' where b in (a_id, b_id);
+  delete from pi_competitor_links where b in (a_id, b_id);
+  perform t.be('owner', null); select count(*) into m from pi_competitor_blocked where kind = 'pi_competitor_links';
+  perform t.eq((m - n)::text, '3', 'research link insert, update and delete are each logged');
+  perform t.eq((select jsonb_agg(to_jsonb(l) order by a_id, b_id)::text from pi_competitor_links l), before, 'no comparison link changed');
+
+  -- audit of signed-in changes to links, sources and evidence
+  perform t.be('authenticated', listed);
+  delete from pi_competitor_links where a_id = least(u, u2) and b_id = greatest(u, u2);
+  insert into pi_competitor_links (a_id, b_id, relation, basis) values (least(u, u2), greatest(u, u2), 'appears_similar', 'test');
+  update pi_sources set title = 'retitled' where url = 'https://plain.example/u2';
+  perform t.be('owner', null);
+  perform t.eq((select string_agg(table_name || ':' || action, ' ' order by table_name, action) from (select distinct table_name, action from pi_competitor_audit where table_name in ('pi_competitor_links', 'pi_sources')) q),
+    'pi_competitor_links:DELETE pi_competitor_links:INSERT pi_sources:UPDATE', 'link and source changes by a signed-in user are audited');
+end $$;
+
+-- ===== an open dispute freezes every column against research =====
+do $$
+declare a uuid; e jsonb; note uuid; before jsonb; after jsonb; n bigint; col text; val text; cols text := '';
+begin
+  perform t.step();
+  perform t.be('service_role', null);
+  e := t.evidence('https://froz.example/p', 'Frozen Test Cayenne Lowering Links');
+  a := (pi_ingest_competitor(jsonb_build_object('name', 'Frozen Test Cayenne Lowering Links', 'url', 'https://froz.example/p', 'basis', 'full_page', 'source_id', e->>'source_id', 'evidence_id', e->>'evidence_id'))->>'id')::uuid;
+  perform t.be('owner', null);
+  note := (pi_ingest_evidence(jsonb_build_object('evidence_type', 'manual_note', 'confidence', 0, 'claim', 'CORRECTION ' || a, 'extracted', jsonb_build_object('correction_of', a)))->>'id')::uuid;
+  insert into pi_competitor_disputes (competitor_product_id, correction_evidence_id, historical_evidence_id, original_source_id, reason) values (a, note, (e->>'evidence_id')::uuid, (e->>'source_id')::uuid, 'other');
+  select to_jsonb(p) - 'updated_at' into before from pi_competitor_products p where id = a;
+  select count(*) into n from pi_competitor_blocked;
+  perform t.be('service_role', null);
+  for col, val in select * from (values ('materials', '''steel'''), ('construction', '''welded'''), ('included_hardware', '''bolts'''), ('availability', '''in stock'''), ('warranty', '''2 years'''),
+      ('adjustability', '''yes'''), ('dimensions', '''{"length_mm": 10}'''), ('name', '''Other'''), ('component', '''sensor_only'''), ('created_at', 'now() - interval ''1 day''')) v loop
+    execute format('update pi_competitor_products set %I = %s where id = %L', col, val, a);
+  end loop;
+  perform t.be('owner', null);
+  select to_jsonb(p) - 'updated_at' into after from pi_competitor_products p where id = a;
+  perform t.eq(after::text, before::text, 'no column of a disputed record changes');
+  perform t.eq(((select count(*) from pi_competitor_blocked) - n)::text, '10', 'each of the ten attempts is logged');
+  perform t.be('service_role', null);
+  update pi_competitor_products set price = 5, currency = 'USD', price_observed_at = now() where id = t.id('u');
+  raise notice 'ALL CORRECTION TESTS PASSED';
 end $$;

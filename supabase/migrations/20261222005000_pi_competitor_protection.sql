@@ -13,6 +13,36 @@ do $$ begin   -- preflight: fail before anything changes
   if exists (select 1 from pi_jobs where status in ('queued', 'running')) then raise exception 'PI_MIGRATE: research jobs are queued or running'; end if;
 end $$;
 
+-- what this database looks like BEFORE the change, so partial_rollback_005000.sql restores this database and not a guess
+create table if not exists pi_migration_005000_prestate (id int generated always as identity primary key, kind text not null, obj text not null, ddl text not null);
+alter table pi_migration_005000_prestate enable row level security;
+revoke all on pi_migration_005000_prestate from public, anon, authenticated, service_role;
+do $$ begin
+  if exists (select 1 from pi_migration_005000_prestate) then return; end if;
+  insert into pi_migration_005000_prestate (kind, obj, ddl)
+    select 'table', c.relname, '' from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind = 'r' and c.relname like 'pi\_%' and c.relname <> 'pi_migration_005000_prestate';
+  insert into pi_migration_005000_prestate (kind, obj, ddl)
+    select 'function', p.oid::regprocedure::text, pg_get_functiondef(p.oid) from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname like 'pi\_%';
+  insert into pi_migration_005000_prestate (kind, obj, ddl)
+    select 'function_grant', p.oid::regprocedure::text, case when a.grantee = 0 then 'public' else quote_ident(pg_get_userbyid(a.grantee)) end
+      from pg_proc p, lateral aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+     where p.pronamespace = 'public'::regnamespace and p.proname like 'pi\_%' and a.grantee <> p.proowner;
+  insert into pi_migration_005000_prestate (kind, obj, ddl)
+    select 'trigger', c.relname || '.' || t.tgname, pg_get_triggerdef(t.oid) from pg_trigger t join pg_class c on c.oid = t.tgrelid
+     where c.relnamespace = 'public'::regnamespace and c.relname like 'pi\_%' and not t.tgisinternal;
+  insert into pi_migration_005000_prestate (kind, obj, ddl)
+    select 'policy', tablename || '.' || policyname, format('create policy %I on %I as %s for %s to %s', policyname, tablename, permissive, cmd, array_to_string(roles, ', '))
+           || coalesce(' using (' || qual || ')', '') || coalesce(' with check (' || with_check || ')', '')
+      from pg_policies where schemaname = 'public' and tablename like 'pi\_%';
+  insert into pi_migration_005000_prestate (kind, obj, ddl)
+    select 'check', c.relname || '.' || o.conname, pg_get_constraintdef(o.oid) from pg_constraint o join pg_class c on c.oid = o.conrelid
+     where c.relnamespace = 'public'::regnamespace and c.relname like 'pi\_%' and o.contype = 'c';
+  insert into pi_migration_005000_prestate (kind, obj, ddl)
+    select 'truncate_grant', c.relname, case when a.grantee = 0 then 'public' else quote_ident(pg_get_userbyid(a.grantee)) end
+      from pg_class c, lateral aclexplode(c.relacl) a where c.relnamespace = 'public'::regnamespace and c.relkind = 'r' and c.relname like 'pi\_%'
+       and a.privilege_type = 'TRUNCATE' and a.grantee <> c.relowner;
+end $$;
+
 ------------------------------------------------------------------ small helpers
 create or replace function pi_is_app() returns boolean language sql stable as
   $$ select current_user in ('anon', 'authenticated') $$;
@@ -109,7 +139,7 @@ do $$ declare t text; begin
     execute format('revoke all on %I from public, anon, authenticated, service_role', t);
     execute format('grant select on %I to authenticated, service_role', t);
     execute format('drop policy if exists %I on %I', t || '_read', t);
-    execute format('create policy %I on %I for select to authenticated using (pi_is_staff())', t || '_read', t);
+    execute format('create policy %I on %I for select to authenticated using (pi_is_admin())', t || '_read', t);
   end loop;
   foreach t in array array['pi_competitor_identities', 'pi_competitor_protected_evidence', 'pi_competitor_holds', 'pi_competitor_hold_decisions', 'pi_competitor_audit', 'pi_page_fetches', 'pi_competitor_hold_sightings'] loop
     execute format('create or replace trigger %I before update or delete on %I for each row execute function pi_append_only()', t || '_append', t);
@@ -121,6 +151,17 @@ do $$ declare t text; begin
   end loop;
 end $$;
 grant insert on pi_competitor_holds, pi_competitor_hold_sightings to service_role;
+
+-- approvals, releases and blocked attempts are restricted too. Staff keep only "this dispute was resolved, as this type".
+do $$ declare t text; begin
+  foreach t in array array['pi_competitor_reviews', 'pi_competitor_fit_releases', 'pi_competitor_blocked'] loop
+    execute format('drop policy if exists %I on %I', t || '_read', t);
+    execute format('create policy %I on %I for select to authenticated using (pi_is_admin())', t || '_read', t);
+  end loop;
+end $$;
+create or replace view pi_competitor_dispute_status as select dispute_id, component from pi_competitor_reviews where pi_is_staff();
+revoke all on pi_competitor_dispute_status from public, anon, authenticated, service_role;
+grant select on pi_competitor_dispute_status to authenticated, service_role;
 
 create or replace view pi_competitor_hold_queue with (security_invoker = true) as
   select h.id, h.matched_competitor_id, h.match_reason, h.confidence, h.original_url, h.identity, h.evidence_id, h.job_id, h.payload, h.created_at,
@@ -200,12 +241,13 @@ end $$;
 ------------------------------------------------------------------ competitor records
 create or replace function pi_guard_competitor() returns trigger language plpgsql as $$
 declare disputed boolean; cap text; k text; tried jsonb := '{}'; n jsonb; o jsonb; m record; ok boolean; maker text;
-  frozen text[] := '{}';
+  frozen text[] := '{}'; asked text;
 begin
   if tg_op = 'DELETE' then
     if pi_is_protected(old.id) then raise log 'PI_REFUSED PI_PROTECTED role=% user=%', current_user, auth.uid(); raise exception 'PI_PROTECTED: a protected competitor record cannot be deleted'; end if;
     return old;
   end if;
+  asked := new.component;
   -- a positive type needs a verified identity on a fetched page (or an approved review)
   if new.component in ('link_rod', 'sensor_with_link', 'sensor_only')
      and (tg_op = 'INSERT' or new.component is distinct from old.component) then
@@ -232,14 +274,15 @@ begin
   if tg_op = 'INSERT' or not pi_is_protected(old.id) then return new; end if;
 
   n := to_jsonb(new); o := to_jsonb(old);
-  if (n - '{updated_at,url_norm,part_number_norm}'::text[]) = (o - '{updated_at,url_norm,part_number_norm}'::text[]) then return new; end if;
+  if (n - '{updated_at,url_norm,part_number_norm}'::text[]) = (o - '{updated_at,url_norm,part_number_norm}'::text[]) and asked is not distinct from old.component then return new; end if;
   if pi_is_app() then raise log 'PI_REFUSED PI_PROTECTED role=% user=%', current_user, auth.uid(); raise exception 'PI_PROTECTED: a protected record changes only through research or an approved review'; end if;
   disputed := pi_open_dispute(old.id) is not null; cap := pi_fit_cap(old.id);
   frozen := array['name', 'manufacturer_id', 'url', 'part_number', 'our_product_id', 'evidence_id', 'source_id'];
   if not exists (select 1 from pi_competitor_reviews r join pi_competitor_disputes d on d.id = r.dispute_id where d.competitor_product_id = old.id and r.component = new.component) then
     frozen := frozen || array['component'];
   end if;
-  if disputed then frozen := frozen || array['component', 'price', 'currency', 'price_observed_at', 'claimed_fitment', 'applicability', 'basis', 'evidence_id', 'source_id', 'component_conflict', 'adjustability', 'dimensions']; end if;
+  -- while a dispute is open nothing about the record changes, including columns added later
+  if disputed then select array_agg(x) into frozen from jsonb_object_keys(o) x where x not in ('updated_at', 'url_norm', 'part_number_norm'); end if;
   if cap is not null then
     frozen := frozen || array['claimed_fitment'];
     if pi_appl_rank(new.applicability) > pi_appl_rank(cap) then frozen := frozen || array['applicability']; end if;
@@ -252,6 +295,7 @@ begin
   foreach k in array frozen loop
     if n->k is distinct from o->k then tried := tried || jsonb_build_object(k, n->k); n := jsonb_set(n, array[k], coalesce(o->k, 'null')); end if;
   end loop;
+  if asked is distinct from old.component and new.component is not distinct from old.component then tried := tried || jsonb_build_object('component', asked); end if;
   if tried = '{}'::jsonb then return new; end if;
   insert into pi_competitor_blocked (dispute_id, fit_lock_id, kind, attempted)
     values ((select id from pi_competitor_disputes where competitor_product_id = old.id order by created_at limit 1),
@@ -324,8 +368,11 @@ create or replace trigger pi_evidence_engine after insert on pi_evidence for eac
 
 create or replace function pi_protect_source_url() returns trigger language plpgsql as $$
 begin
-  if (new.url, new.domain) is distinct from (old.url, old.domain) and exists (select 1 from pi_evidence e where e.source_id = old.id
-        and (pi_evidence_is_protected(e.id) or (pi_is_app() and exists (select 1 from pi_engine_evidence g where g.evidence_id = e.id)))) then
+  if (new.url, new.domain) is distinct from (old.url, old.domain) and (
+        exists (select 1 from pi_evidence e where e.source_id = old.id
+          and (pi_evidence_is_protected(e.id) or (pi_is_app() and exists (select 1 from pi_engine_evidence g where g.evidence_id = e.id))))
+        or exists (select 1 from pi_competitor_products c where c.source_id = old.id and pi_is_protected(c.id))
+        or exists (select 1 from pi_competitor_price_history h where h.source_id = old.id and pi_is_protected(h.competitor_product_id))) then
     raise log 'PI_REFUSED PI_SOURCE role=% user=%', current_user, auth.uid(); raise exception 'PI_SOURCE: the address behind kept evidence cannot be changed';
   end if;
   return new;
@@ -597,9 +644,19 @@ do $$ declare f text; begin
 end $$;
 
 create or replace function pi_guard_competitor_link() returns trigger language plpgsql as $$
+declare ids uuid[] := '{}'; p uuid; o jsonb; n jsonb;
 begin
-  if not (pi_is_protected(old.a_id) or pi_is_protected(old.b_id)) then if tg_op = 'DELETE' then return old; end if; return new; end if;
-  if current_user = 'service_role' then return null; end if;
+  if tg_op <> 'INSERT' then ids := ids || array[old.a_id, old.b_id]; o := to_jsonb(old); end if;
+  if tg_op <> 'DELETE' then ids := ids || array[new.a_id, new.b_id]; n := to_jsonb(new); end if;
+  select x into p from unnest(ids) x where pi_is_protected(x) limit 1;
+  if p is null then if tg_op = 'DELETE' then return old; end if; return new; end if;
+  if current_user = 'service_role' then   -- research: ignore the change and record the attempt
+    insert into pi_competitor_blocked (dispute_id, fit_lock_id, kind, attempted)
+      values ((select id from pi_competitor_disputes where competitor_product_id = p order by created_at limit 1),
+              (select id from pi_competitor_fit_locks where competitor_product_id = p order by created_at limit 1),
+              tg_table_name, jsonb_build_object('operation', tg_op, 'old', o, 'new', n));
+    return null;
+  end if;
   raise log 'PI_REFUSED PI_LINKS role=% user=%', current_user, auth.uid();
   raise exception 'PI_LINKS: comparison links of a protected record cannot be changed';
 end $$;
@@ -615,7 +672,13 @@ end $$;
 create or replace trigger pi_competitor_products_guard before insert or update or delete on pi_competitor_products for each row execute function pi_guard_competitor();
 create or replace trigger pi_competitor_applications_guard before insert or update or delete on pi_competitor_applications for each row execute function pi_guard_competitor_child();
 create or replace trigger pi_price_history_guard before insert or update or delete on pi_competitor_price_history for each row execute function pi_guard_competitor_child();
-create or replace trigger pi_competitor_links_guard before update or delete on pi_competitor_links for each row execute function pi_guard_competitor_link();
+create or replace trigger pi_competitor_links_guard before insert or update or delete on pi_competitor_links for each row execute function pi_guard_competitor_link();
+create or replace trigger pi_evidence_protect before insert or update or delete on pi_evidence for each row execute function pi_protect_evidence();
+create or replace trigger pi_evidence_no_truncate before truncate on pi_evidence for each statement execute function pi_protect_evidence_truncate();
+create or replace trigger pi_sources_protect_url before update on pi_sources for each row execute function pi_protect_source_url();
+create or replace trigger pi_competitor_links_audit after insert or update or delete on pi_competitor_links for each row execute function pi_audit_competitor();
+create or replace trigger pi_evidence_audit after update or delete on pi_evidence for each row execute function pi_audit_competitor();
+create or replace trigger pi_sources_audit after update or delete on pi_sources for each row execute function pi_audit_competitor();
 create or replace trigger pi_sources_keep before delete on pi_sources for each row execute function pi_keep_referenced();
 create or replace trigger pi_manufacturers_keep before delete on pi_manufacturers for each row execute function pi_keep_referenced();
 create or replace trigger pi_products_keep before delete on pi_products for each row execute function pi_keep_referenced();
@@ -638,6 +701,14 @@ do $$ begin
                  or (x.e is not null and not exists (select 1 from pi_competitor_protected_evidence p where p.competitor_product_id = x.c and p.evidence_id = x.e))) then
     raise exception 'PI_MIGRATE: an existing protected record was not fully registered';
   end if;
+end $$;
+
+do $$ declare x text; begin
+  foreach x in array array['pi_evidence.pi_evidence_protect', 'pi_evidence.pi_evidence_no_truncate', 'pi_evidence.pi_evidence_engine', 'pi_sources.pi_sources_protect_url',
+      'pi_competitor_links.pi_competitor_links_guard', 'pi_competitor_products.pi_competitor_products_guard'] loop
+    if not exists (select 1 from pg_trigger t join pg_class c on c.oid = t.tgrelid where c.relname || '.' || t.tgname = x and t.tgenabled <> 'D') then
+      raise exception 'PI_MIGRATE: trigger % is missing or disabled', x; end if;
+  end loop;
 end $$;
 
 ------------------------------------------------------------------ 4. only now remove the narrower old triggers
