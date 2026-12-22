@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fitmentField, priceField, partNumberProblem, nameInQuote, identityProblem, currencyOnPage, pageDollar } from '../../../functions/pi-research/competitorfields.ts';
+import { fitmentField, priceField, partNumberEvidence, nameInQuote, identityProblem, currencyOnPage, pageDollar } from '../../../functions/pi-research/competitorfields.ts';
 import { sourceStatus } from '../../../functions/pi-research/partlookup.ts';
 
 const ID = 'Cayenne Air Suspension Lowering Links CY-100A';
@@ -10,14 +10,14 @@ const price = (p: unknown, q: string, page: string | null = PAGE, cur: unknown =
 
 test('identity, fitment and price are verified from separate passages of one page', () => {
   assert.ok(nameInQuote('Cayenne Air Suspension Lowering Links', ID));
-  assert.equal(partNumberProblem('CY-100A', ID), null);
+  assert.equal(partNumberEvidence('CY-100A', ID, PAGE).ok, true);
   const f = fitmentField('Fitment: Porsche Cayenne 958 2011-2017', PAGE, ID, 'CY-100A', T);
   assert.equal(f.status, 'verified', f.reason ?? ''); assert.equal(f.level, 'confirmed');
   const p = price(209.99, 'Price $209.99 USD');
   assert.deepEqual([p.status, p.amount, p.currency], ['verified', 209.99, 'USD'], p.reason ?? '');
 });
 test('a part number with a missing or different suffix is rejected', () => {
-  assert.ok(partNumberProblem('CY-100B', ID)); assert.ok(partNumberProblem('CY-100', ID));
+  assert.equal(partNumberEvidence('CY-100B', ID, PAGE).ok, false); assert.equal(partNumberEvidence('CY-100', ID, PAGE).ok, false);
 });
 test('fitment is not established by identity: wrong vehicle, invented wording, other product and exclusions are rejected', () => {
   const no = (q: unknown, page: string | null = PAGE) => assert.notEqual(fitmentField(q, page, ID, 'CY-100A', T).status, 'verified', String(q));

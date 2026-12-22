@@ -85,12 +85,12 @@ do $$ declare s1 jsonb; s2 jsonb; s1b jsonb; e1 jsonb; e1b jsonb; e2 jsonb; p1 j
   pr2 := pi_ingest_product('{"category_slug":"air-suspension-lowering-links","name":"TGK Link","tgk_sku":"tgk-ll-0001","kind":"tgk","subtype":"ride_height_link"}');
   perform t.eq(pr->>'id', pr2->>'id', 'a TGK SKU is matched case-insensitively');
   perform t.fails($q$select pi_ingest_product('{"category_slug":"nope","name":"x"}')$q$, 'unknown category is refused', 'P0001');
-  x := pi_ingest_competitor('{"name":"Rival Link","manufacturer":"RivalCo","url":"https://rival.com/p/1","price":49.99}');
+  x := pi_ingest_competitor('{"name":"Rival Link","manufacturer":"RivalCo","url":"https://rival.com/p/1","price":49.99,"currency":"USD"}');
   perform t.eq(x->>'price_changed', 'true', 'first price is recorded');
-  x := pi_ingest_competitor('{"name":"Rival Link","manufacturer":"RivalCo","url":"https://www.rival.com/p/1?ref=a","price":49.99}');
+  x := pi_ingest_competitor('{"name":"Rival Link","manufacturer":"RivalCo","url":"https://www.rival.com/p/1?ref=a","price":49.99,"currency":"USD"}');
   perform t.eq(x->>'existing', 'true', 'same competitor page is reused');
   perform t.eq(x->>'price_changed', 'false', 'unchanged price is not a change');
-  x := pi_ingest_competitor('{"name":"Rival Link","manufacturer":"RivalCo","url":"https://rival.com/p/1","price":54.99}');
+  x := pi_ingest_competitor('{"name":"Rival Link","manufacturer":"RivalCo","url":"https://rival.com/p/1","price":54.99,"currency":"USD"}');
   perform t.eq(x->>'price_changed', 'true', 'a changed price is detected');
   perform t.eq((select count(*)::text from pi_competitor_price_history where competitor_product_id = (x->>'id')::uuid), '3', 'every observed price is kept as history');
   x := pi_ingest_competitor('{"name":"Rival Link no price","manufacturer":"RivalCo","url":"https://rival.com/p/2"}');
@@ -129,7 +129,7 @@ do $$ declare s1 jsonb; s2 jsonb; s1b jsonb; e1 jsonb; e1b jsonb; e2 jsonb; p1 j
     perform t.fails($q$insert into pi_vehicle_parts (vehicle_id, part_number_id, position, component) select vehicle_id, part_number_id, 'front', 'bogus' from pi_vehicle_parts limit 1$q$, 'component must be one of the four classes', '23514');
     perform t.eq((select (e->>'component') || ':' || (e->>'evidence_confidence') from jsonb_array_elements(pi_opportunity_inputs('{}')->'vehicle_parts') e where e->>'vehicle_id' = vx->>'id' limit 1), 'unknown:70', 'gate inputs carry component and the evidence confidence');
     perform t.eq(jsonb_typeof(pi_opportunity_inputs('{}')->'competitors'), 'array', 'gate inputs still return competitors');
-    x := pi_ingest_competitor('{"name":"Gate Rival","manufacturer":"RivalCo","url":"https://rival.com/p/gate","price":120}');
+    x := pi_ingest_competitor('{"name":"Gate Rival","manufacturer":"RivalCo","url":"https://rival.com/p/gate","price":120,"currency":"USD"}');
     perform t.eq((select (e->>'price_verified') || ':' || coalesce(e->>'name', '-') from jsonb_array_elements(pi_opportunity_inputs('{}')->'competitors') e where e->>'competitor_id' = x->>'id' limit 1), null, 'a competitor with no application is not an input row');
   end;
   -- permissions

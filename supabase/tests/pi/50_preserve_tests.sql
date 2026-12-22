@@ -46,7 +46,7 @@ do $$ declare proj uuid; vx jsonb; pc jsonb; src jsonb; ev1 jsonb; ev2 jsonb; vp
   perform t.eq((select basis from pi_competitor_products where id = cid), 'full_page', 'the competitor keeps its full_page basis');
   perform t.eq(c2->>'preserved_classification', 'true', 'the competitor ingest reports the preservation');
   -- no false price verification: a snippet-only competitor price is never verified
-  c1 := pi_ingest_competitor(jsonb_build_object('name', 'P9A Snippet', 'manufacturer', 'RivalCo', 'url', 'https://rival2.example/p9a', 'price', 99, 'component', 'unknown', 'basis', 'search_snippet', 'project_id', proj, 'source_id', src->>'id'));
+  c1 := pi_ingest_competitor(jsonb_build_object('name', 'P9A Snippet', 'manufacturer', 'RivalCo', 'url', 'https://rival2.example/p9a', 'price', 99, 'currency', 'USD', 'component', 'unknown', 'basis', 'search_snippet', 'project_id', proj, 'source_id', src->>'id'));
   perform t.eq((select coalesce(bool_or((e->>'price_verified')::boolean), false)::text from jsonb_array_elements(pi_opportunity_inputs('{}')->'competitors') e where e->>'competitor_id' = c1->>'id'), 'false', 'a snippet-only price is never a verified price');
   -- evidence history: a later, weaker observation of the same source + claim is its own row; the verified record is never rewritten
   declare ea jsonb; eb jsonb; ec jsonb; begin

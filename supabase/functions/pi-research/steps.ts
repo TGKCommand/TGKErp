@@ -13,7 +13,7 @@ import type { VehicleQuery } from './categories.ts';
 import { candidatePairs, compareParts } from './crossref.ts';
 import type { PartView } from './crossref.ts';
 import { similarity } from './competitor.ts';
-import { fitmentField, priceField, partNumberProblem, nameInQuote, identityProblem } from './competitorfields.ts';
+import { fitmentField, priceField, partNumberEvidence, nameInQuote, identityProblem } from './competitorfields.ts';
 import { evaluate } from './opportunity.ts';
 import type { OppInputs } from './opportunity.ts';
 import { isTgkOwned } from './exclusions.ts';
@@ -60,6 +60,8 @@ async function plan(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
 const pickVehicle = (i: any): VehicleQuery => ({ make: i.make, model: i.model, chassis_code: i.chassis_code ?? null, year_from: i.year_from ?? null, year_to: i.year_to ?? null, suspension_system: i.suspension_system ?? null, region: i.region ?? null });
 
 // ------------------------------------------------------------------------------------------------ search plumbing
+/** Kept with the step so a rejection can be diagnosed later without paying to search again. */
+const rawResponse = (text: string) => text.slice(0, 40_000);
 async function search(ctx: Ctx, c: ClaimedStep, prompt: string, allowedDomains?: string[]): Promise<SearchState> {
   const resume: SearchState | null = c.step.input.resume ?? null;
   let out;
@@ -120,7 +122,7 @@ async function oemSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   await call(ctx.db, 'pi_record_coverage', { vehicle_id: inp.vehicle_id, topic: 'oem_links', outcome: res.outcome, project_id: c.project.id });
   if (res.outcome === 'search_failed') fail('search_failed', 'the search did not run or returned an error: ' + st.errors.join(','));
   if (res.outcome === 'source_unavailable') fail('source_unavailable', 'the search service was unavailable: ' + st.errors.join(','), 120);
-  return { outcome: res.outcome, output: res.summary,
+  return { outcome: res.outcome, output: { ...res.summary, model_response: res.raw },
            enqueue: [{ kind: 'competitor_search', optional: true, input: inp }, { kind: 'crossref', input: { vehicle_id: inp.vehicle_id, part_number_ids: res.partIds } },
                      { kind: 'opportunity', optional: true, input: { vehicle_id: inp.vehicle_id } }, { kind: 'report' }] };
 }
@@ -138,7 +140,7 @@ async function oemOfficial(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   const res = await ingestPartFindings(ctx, c, st, { vehicleId: inp.vehicle_id, topic: null, target: targetOf(v) });
   if (res.outcome === 'search_failed') fail('search_failed', 'the official-source search did not run or returned an error: ' + st.errors.join(','));
   if (res.outcome === 'source_unavailable') fail('source_unavailable', 'the search service was unavailable: ' + st.errors.join(','), 120);
-  return { outcome: res.outcome, output: { ...res.summary, official_only: true, domains } };
+  return { outcome: res.outcome, output: { ...res.summary, model_response: res.raw, official_only: true, domains } };
 }
 
 async function refreshLookup(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
@@ -148,7 +150,7 @@ async function refreshLookup(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   const res = await ingestPartFindings(ctx, c, st, { vehicleId: null, topic: null });
   if (res.outcome === 'search_failed') fail('search_failed', 'refresh search failed: ' + st.errors.join(','));
   if (res.outcome === 'source_unavailable') fail('source_unavailable', 'search service unavailable', 120);
-  return { outcome: res.outcome, output: res.summary };
+  return { outcome: res.outcome, output: { ...res.summary, model_response: res.raw } };
 }
 
 // ------------------------------------------------------------------------------------------------ one known part number
@@ -158,7 +160,7 @@ async function partLookup(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   const number: string = c.step.input.number; const v: VehicleQuery | undefined = c.step.input.vehicle;
   const st = await search(ctx, c, lookupPrompt(number, v));
   const parsed = parseFindings(st.text);
-  if (parsed === null && st.results.length > 0) throw new StepError('the model did not return findings in the required json format', { retryable: true });
+  if (parsed === null && st.results.length > 0) throw new StepError('the model did not return findings in the required json format. Response began: ' + st.text.slice(0, 1500), { retryable: true });
   const { accepted, rejected } = checkFindings(parsed ?? [], st);
   const pv = await verifyPages(ctx, accepted);
   const trusted = new Map<string, string | null>();
@@ -168,13 +170,13 @@ async function partLookup(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   if (outcome === 'search_failed') fail('search_failed', 'the part-number search did not run or returned an error: ' + st.errors.join(','));
   if (outcome === 'source_unavailable') fail('source_unavailable', 'the search service was unavailable: ' + st.errors.join(','), 120);
   return { outcome, output: { outcome, number, searched_as: numberVariants(number), searches: st.searches, results: st.results.length, lookup: notes.findings,
-    not_established: notes.notEstablished, rejected_detail: [...detail(rejected), ...notes.rejected], pages_checked: pv.pages, evidence_basis: pv.basisCounts, discovered_urls: discovered(st) } };
+    not_established: notes.notEstablished, rejected_detail: [...detail(rejected), ...notes.rejected], pages_checked: pv.pages, evidence_basis: pv.basisCounts, discovered_urls: discovered(st), model_response: rawResponse(st.text) } };
 }
 
 async function ingestPartFindings(ctx: Ctx, c: ClaimedStep, st: SearchState, o: { vehicleId: string | null; topic: string | null; target?: Target | null }) {
   const cfg = categoryFor(await ctx.categorySlug());
   const parsed = parseFindings(st.text);
-  if (parsed === null && st.results.length > 0) throw new StepError('the model did not return findings in the required json format', { retryable: true });
+  if (parsed === null && st.results.length > 0) throw new StepError('the model did not return findings in the required json format. Response began: ' + st.text.slice(0, 1500), { retryable: true });
   const { accepted, rejected } = checkFindings(parsed ?? [], st);
   const pv = await verifyPages(ctx, accepted);
   const appl = { confirmed: 0, family_only: 0, ambiguous: 0 };
@@ -235,7 +237,7 @@ async function ingestPartFindings(ctx: Ctx, c: ClaimedStep, st: SearchState, o: 
   }
   const outcome = classify({ searches: st.searches, resultCount: st.results.length, errors: st.errors, accepted: ingested, rejected: rejected.length, conflicts, unverified });
   const summary = { outcome, unverified_leads: leads, discovered_urls: discovered(st), searches: st.searches, results: st.results.length, search_errors: st.errors, accepted: ingested, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), evidence_basis: pv.basisCounts, pages_checked: pv.pages, applicability: appl, dropped_specs: droppedSpecs, conflicts, unverified, sensor_with_link: sensorWithLink, unknown_component: unknownComponent, preserved_classification: preserved, promotion_withheld: withheld, evidence_tiers: tierCounts(keptBasis, st.results.length), url_only_confidence_cap: URL_ONLY_CAP };
-  return { outcome, summary, partIds: [...new Set(partIds)].slice(0, 40) };
+  return { outcome, raw: rawResponse(st.text), summary, partIds: [...new Set(partIds)].slice(0, 40) };
 }
 const sourceType = (etype: string, kind: unknown) => etype === 'manufacturer' ? 'manufacturer' : etype === 'oem_doc' ? 'oem_doc' : ['retailer', 'forum', 'spec_database'].includes(String(kind)) ? String(kind) : 'other';
 
@@ -270,8 +272,8 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
       if (!rel.ok) { rejected.push({ finding: f, reason: `irrelevant source: ${rel.reason}` }); continue; }
     }
     const pageText0 = a.page?.status === 'full_page' ? a.page.text : null;
-    const pnBad = partNumberProblem(f.part_number, a.quote);
-    if (pnBad) { rejected.push({ finding: f, reason: pnBad }); continue; }
+    const pn = partNumberEvidence(f.part_number, a.quote, pageText0);
+    if (!pn.ok) { rejected.push({ finding: f, reason: pn.reason! }); continue; }
     if (pageText0 != null && /lift kit|related or recommended/.test(identityProblem(String(f.name), a.quote, a.page?.title ?? null, pageText0) ?? '')) {
       rejected.push({ finding: f, reason: identityProblem(String(f.name), a.quote, a.page?.title ?? null, pageText0)! }); continue;
     }
@@ -281,7 +283,7 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
     const etype = evidenceTypeFor(a.mode, trusted, 'retailer');
     const pageText = a.page?.status === 'full_page' ? a.page.text : null;
     const idBad = verified ? identityProblem(String(f.name), a.quote, a.page?.title ?? null, pageText as string) : pageText == null ? 'the page was not read' : matchQuote(a.quote, pageText).reason;
-    const identity = { status: verified && !idBad ? 'verified' : 'rejected', quote: a.quote.slice(0, 500), part_number: verified ? f.part_number ?? null : null,
+    const identity = { status: verified && !idBad ? 'verified' : 'rejected', quote: a.quote.slice(0, 500), part_number: verified ? f.part_number ?? null : null, part_number_quote: verified ? pn.quote : null,
       reason: idBad,
       manufacturer: f.manufacturer && nameInQuote(String(f.manufacturer), `${a.quote} ${a.page?.title ?? ''} ${a.domain}`) ? String(f.manufacturer) : null, seller: a.domain, url: a.sourceUrl };
     const known = identity.status === 'verified';
@@ -319,7 +321,7 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   await call(ctx.db, 'pi_record_coverage', { vehicle_id: inp.vehicle_id, topic: 'competitors', outcome, project_id: c.project.id });
   if (outcome === 'search_failed') fail('search_failed', 'competitor search failed: ' + st.errors.join(','));
   if (outcome === 'source_unavailable') fail('source_unavailable', 'search service unavailable', 120);
-  return { outcome, output: { outcome, fields, unverified_leads: leads, discovered_urls: discovered(st), competitors: ingested, linked_to_target: linked, components: classes, preserved_classification: preservedC, evidence_tiers: tierCounts(tierRows, st.results.length), evidence_basis: pv.basisCounts, pages_checked: pv.pages, excluded_tgk: excludedTgk, price_changes: priceChanges, dropped_prices: droppedPrices, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), search_errors: st.errors } };
+  return { outcome, output: { outcome, fields, unverified_leads: leads, discovered_urls: discovered(st), competitors: ingested, linked_to_target: linked, components: classes, preserved_classification: preservedC, evidence_tiers: tierCounts(tierRows, st.results.length), evidence_basis: pv.basisCounts, pages_checked: pv.pages, excluded_tgk: excludedTgk, price_changes: priceChanges, dropped_prices: droppedPrices, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), search_errors: st.errors, model_response: rawResponse(st.text) } };
 }
 
 // ------------------------------------------------------------------------------------------------ cross-reference
