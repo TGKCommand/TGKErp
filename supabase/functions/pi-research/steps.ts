@@ -92,6 +92,8 @@ function provenance(a: Checked, extra: Record<string, unknown> = {}) {
   return { basis: a.basis, page_title: a.page?.title ?? null, page_http_status: a.page?.http_status ?? null, fetch_reason: a.page?.reason ?? null, retrieved_at: a.page?.retrieved_at ?? null,
            passage: a.basis === 'full_page' && a.page ? passageAround(a.quote, a.page.text) : null, ...extra };
 }
+/** What the search tool returned, kept in the step output for diagnosis only. It is never stored as a source or as evidence. */
+const discovered = (st: SearchState) => st.results.slice(0, 25).map((r) => ({ url: r.url.slice(0, 300), title: r.title.slice(0, 160) }));
 const detail = (r: { finding: any; reason: string }[]) => r.slice(0, 40).map((x) => ({ reason: x.reason, source_url: x.finding?.source_url ?? null, part_number: x.finding?.part_number ?? null, name: x.finding?.name ?? null, quote: typeof x.finding?.quote === 'string' ? x.finding.quote.slice(0, 200) : null }));
 const targetOf = (v: VehicleQuery | undefined): Target | null => v?.model ? { make: v.make, model: v.model, chassis_code: v.chassis_code ?? null, year_from: v.year_from ?? null, year_to: v.year_to ?? null } : null;
 
@@ -193,7 +195,7 @@ async function ingestPartFindings(ctx: Ctx, c: ClaimedStep, st: SearchState, o: 
     ingested++;
   }
   const outcome = classify({ searches: st.searches, resultCount: st.results.length, errors: st.errors, accepted: ingested, rejected: rejected.length, conflicts, unverified });
-  const summary = { outcome, searches: st.searches, results: st.results.length, search_errors: st.errors, accepted: ingested, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), evidence_basis: pv.basisCounts, pages_checked: pv.pages, applicability: appl, dropped_specs: droppedSpecs, conflicts, unverified, sensor_with_link: sensorWithLink, unknown_component: unknownComponent, preserved_classification: preserved, promotion_withheld: withheld, evidence_tiers: tierCounts(keptBasis, st.results.length), url_only_confidence_cap: URL_ONLY_CAP };
+  const summary = { outcome, discovered_urls: discovered(st), searches: st.searches, results: st.results.length, search_errors: st.errors, accepted: ingested, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), evidence_basis: pv.basisCounts, pages_checked: pv.pages, applicability: appl, dropped_specs: droppedSpecs, conflicts, unverified, sensor_with_link: sensorWithLink, unknown_component: unknownComponent, preserved_classification: preserved, promotion_withheld: withheld, evidence_tiers: tierCounts(keptBasis, st.results.length), url_only_confidence_cap: URL_ONLY_CAP };
   return { outcome, summary, partIds: [...new Set(partIds)].slice(0, 40) };
 }
 const sourceType = (etype: string, kind: unknown) => etype === 'manufacturer' ? 'manufacturer' : etype === 'oem_doc' ? 'oem_doc' : ['retailer', 'forum', 'spec_database'].includes(String(kind)) ? String(kind) : 'other';
@@ -258,7 +260,7 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   await call(ctx.db, 'pi_record_coverage', { vehicle_id: inp.vehicle_id, topic: 'competitors', outcome, project_id: c.project.id });
   if (outcome === 'search_failed') fail('search_failed', 'competitor search failed: ' + st.errors.join(','));
   if (outcome === 'source_unavailable') fail('source_unavailable', 'search service unavailable', 120);
-  return { outcome, output: { outcome, competitors: ingested, linked_to_target: linked, components: classes, preserved_classification: preservedC, evidence_tiers: tierCounts(tierRows, st.results.length), evidence_basis: pv.basisCounts, pages_checked: pv.pages, excluded_tgk: excludedTgk, price_changes: priceChanges, dropped_prices: droppedPrices, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), search_errors: st.errors } };
+  return { outcome, output: { outcome, discovered_urls: discovered(st), competitors: ingested, linked_to_target: linked, components: classes, preserved_classification: preservedC, evidence_tiers: tierCounts(tierRows, st.results.length), evidence_basis: pv.basisCounts, pages_checked: pv.pages, excluded_tgk: excludedTgk, price_changes: priceChanges, dropped_prices: droppedPrices, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), search_errors: st.errors } };
 }
 
 // ------------------------------------------------------------------------------------------------ cross-reference

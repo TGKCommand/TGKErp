@@ -242,5 +242,8 @@ test('integrated: the step budget - at most 10 distinct pages are fetched per st
   const j = await start({ make: 'Audi', model: 'Q7', chassis_code: '4M', suspension_system: 'air', note: 'budget' });
   await drain(cfg(world(many, []), { pageFetch: pf }));
   assert.equal(pf.calls.length, 10); const oem = kind(await steps(j.job_id), 'oem_search').output;
+  // what the search returned is kept for diagnosis (at most 25 entries) and is not turned into sources
+  assert.ok(Array.isArray(oem.discovered_urls) && oem.discovered_urls.length > 0 && oem.discovered_urls.length <= 25, JSON.stringify(oem.discovered_urls));
+  assert.ok(oem.discovered_urls.every((r: any) => typeof r.url === 'string' && typeof r.title === 'string'));
   assert.equal(oem.evidence_basis.full_page, 10); assert.equal(oem.evidence_basis.search_snippet, 2);
 });
