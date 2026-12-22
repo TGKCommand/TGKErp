@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fitmentField, priceField, partNumberProblem, nameInQuote, currencyOnPage, pageDollar } from '../../../functions/pi-research/competitorfields.ts';
+import { fitmentField, priceField, partNumberProblem, nameInQuote, identityProblem, currencyOnPage, pageDollar } from '../../../functions/pi-research/competitorfields.ts';
 import { sourceStatus } from '../../../functions/pi-research/partlookup.ts';
 
 const ID = 'Cayenne Air Suspension Lowering Links CY-100A';
@@ -47,4 +47,10 @@ test('source status says what actually happened', () => {
   assert.match(out, /Page accessible - marketplace source, retained as unverified lead \(1\)/);
   assert.match(out, /Page not accessible \(1\)/); assert.match(out, /quotation was rejected.*\(1\)/);
   assert.ok(!/No source page could be read/.test(out));
+});
+test('a lift kit and a related-products listing are not accepted as the product', () => {
+  assert.match(identityProblem('Cayenne Air Suspension Links', 'Cayenne Air Suspension Lift Links', null, 'Cayenne Air Suspension Lift Links') ?? '', /lift kit/);
+  const page = 'Cayenne Lift Links | Related products | Macan Lowering Links $99.00 USD';
+  assert.match(identityProblem('Macan Lowering Links', 'Macan Lowering Links', 'Cayenne Links', page) ?? '', /related or recommended/);
+  assert.equal(identityProblem('Cayenne Lowering Links', ID, ID, PAGE), null);
 });

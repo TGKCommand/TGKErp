@@ -13,7 +13,7 @@ import type { VehicleQuery } from './categories.ts';
 import { candidatePairs, compareParts } from './crossref.ts';
 import type { PartView } from './crossref.ts';
 import { similarity } from './competitor.ts';
-import { fitmentField, priceField, partNumberProblem, nameInQuote } from './competitorfields.ts';
+import { fitmentField, priceField, partNumberProblem, nameInQuote, identityProblem } from './competitorfields.ts';
 import { evaluate } from './opportunity.ts';
 import type { OppInputs } from './opportunity.ts';
 import { isTgkOwned } from './exclusions.ts';
@@ -269,15 +269,20 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
       const rel = assessSource({ url: a.sourceUrl, title: a.page?.title ?? null }, a.quote, target);
       if (!rel.ok) { rejected.push({ finding: f, reason: `irrelevant source: ${rel.reason}` }); continue; }
     }
+    const pageText0 = a.page?.status === 'full_page' ? a.page.text : null;
     const pnBad = partNumberProblem(f.part_number, a.quote);
     if (pnBad) { rejected.push({ finding: f, reason: pnBad }); continue; }
+    if (pageText0 != null && /lift kit|related or recommended/.test(identityProblem(String(f.name), a.quote, a.page?.title ?? null, pageText0) ?? '')) {
+      rejected.push({ finding: f, reason: identityProblem(String(f.name), a.quote, a.page?.title ?? null, pageText0)! }); continue;
+    }
     // Only a verified genuine link counts as a competitor. A sensor assembly, or a product whose class cannot be proven, is recorded for traceability but is restricted: no price, no dimensions, no fitment link.
     const genuine = component === 'link_rod' || !cfg.functionField;
     const trusted: string | null = await call(ctx.db, 'pi_trusted_domain', { domain: a.domain });
     const etype = evidenceTypeFor(a.mode, trusted, 'retailer');
     const pageText = a.page?.status === 'full_page' ? a.page.text : null;
-    const identity = { status: verified && nameInQuote(String(f.name), a.quote) ? 'verified' : 'rejected', quote: a.quote.slice(0, 500), part_number: verified ? f.part_number ?? null : null,
-      reason: !verified ? (pageText == null ? 'the page was not read' : matchQuote(a.quote, pageText).reason) : nameInQuote(String(f.name), a.quote) ? null : 'the quotation does not name this product',
+    const idBad = verified ? identityProblem(String(f.name), a.quote, a.page?.title ?? null, pageText as string) : pageText == null ? 'the page was not read' : matchQuote(a.quote, pageText).reason;
+    const identity = { status: verified && !idBad ? 'verified' : 'rejected', quote: a.quote.slice(0, 500), part_number: verified ? f.part_number ?? null : null,
+      reason: idBad,
       manufacturer: f.manufacturer && nameInQuote(String(f.manufacturer), `${a.quote} ${a.page?.title ?? ''} ${a.domain}`) ? String(f.manufacturer) : null, seller: a.domain, url: a.sourceUrl };
     const known = identity.status === 'verified';
     const fitment = fitmentField(f.fitment_quote, pageText, a.quote, f.part_number ?? null, target);

@@ -18,6 +18,15 @@ export function nameInQuote(name: string, quote: string): boolean {
   const q = new Set(words(quote)); const n = words(name); return n.length > 0 && n.filter((w) => q.has(w)).length / n.length >= 0.6;
 }
 /** The exact part number, suffix included, must be in the identity quotation. */
+const LIFT = /\blift(ing)?\s+(links?|linkages?|kit)\b/i, LOWER = /\b(lower(s|ing)?|drop)\b/i;
+/** A lift kit is not a lowering link, and a product listed under "related products" is not what the page sells. */
+export function identityProblem(name: string, quote: string, pageTitle: string | null, page: string): string | null {
+  if (!nameInQuote(name, quote)) return 'the quotation does not name this product';
+  if ([quote, pageTitle ?? ''].some((t) => LIFT.test(t) && !LOWER.test(t))) return 'the page sells a lift kit, not a lowering link';
+  const m = matchQuote(quote, page); const head = OTHER_SECTION_RE.exec(page);
+  if (m.ok && head && m.start > head.index && !(pageTitle && nameInQuote(name, pageTitle))) return 'the product sits in a related or recommended products section';
+  return null;
+}
 export const partNumberProblem = (partNumber: unknown, quote: string): string | null =>
   partNumber && !hasExactNumber(quote, String(partNumber)) ? `part number ${partNumber} is missing from the product quotation or does not match it exactly` : null;
 
