@@ -1,5 +1,7 @@
 // Exact part-number research: query variants, source tiering and the plain-language "what is still not established" list. Pure functions; no I/O.
 // A source tier is a LABEL for the reader. It never verifies anything and never changes confidence.
+import { isMarketplace } from './marketplace.ts';
+import { hasExactNumber } from './quotematch.ts';
 import { alnum, headlightFields, isHeadlightText, numberInQuote } from './anthropic.ts';
 import type { Checked, SearchState } from './anthropic.ts';
 import type { VehicleQuery } from './categories.ts';
@@ -31,6 +33,7 @@ export type Tier = 'official_oem' | 'authorized_distributor' | 'independent_cata
 const DEALER_RE = /(^|\.)(parts\.[a-z]*(audi|porsche|vw|volkswagen)[a-z-]*\.com|parts\.vw\.com|porsche\.oempartsonline\.com|audi\.oempartsonline\.com|vw\.oempartsonline\.com)$/i;
 const MAKER_RE = /(^|\.)(034motorsport|ctsturbo|racingline|performancebyie|meganracing)\.com$/i;
 export function sourceTier(domain: string, trusted: string | null, quoteOnPage: boolean): Tier {
+  if (isMarketplace(domain)) return 'search_lead';
   if (!quoteOnPage) return 'search_lead';
   if (trusted === 'manufacturer' || trusted === 'oem_doc') return 'official_oem';
   if (trusted === 'oem_catalog' || DEALER_RE.test(domain)) return 'authorized_distributor';
@@ -44,28 +47,28 @@ export interface Note {
 }
 export function buildNotes(number: string, accepted: Checked[], st: SearchState, trusted: Map<string, string | null>, target: Target | null) {
   const findings: Note[] = []; const rejected: { reason: string; source_url: string | null; part_number: string | null; name: string | null; quote: string | null }[] = [];
-  const want = alnum(number);
   for (const a of accepted) {
     const f = a.finding;
     const no = (reason: string) => rejected.push({ reason, source_url: a.sourceUrl, part_number: number, name: null, quote: a.quote.slice(0, 200) });
-    if (!alnum(a.quote).includes(want)) { no('the quote does not contain this part number'); continue; }
+    if (!hasExactNumber(a.quote, number)) { no('the quote does not contain this part number'); continue; }
     if (isTgkOwned({ url: a.sourceUrl, sourceUrl: a.sourceUrl })) { no('TGK-owned storefront - not an independent source'); continue; }
     if (findings.some((x) => x.url === a.sourceUrl)) continue;
     const onPage = a.basis === 'full_page';
+    const usable = onPage && !isMarketplace(a.sourceUrl);   // a seller's listing supplies no dimension, application or fit
     const inQuote = (s: unknown) => typeof s === 'string' && alnum(s).length >= 2 && alnum(a.quote).includes(alnum(s));
     const dimensions: Record<string, string | number> = {};
-    if (onPage) for (const [k, val] of Object.entries(f.dimensions ?? {})) {
+    if (usable) for (const [k, val] of Object.entries(f.dimensions ?? {})) {
       if (typeof val === 'number' ? numberInQuote(val, a.quote) : inQuote(val)) dimensions[k] = val as string | number;
     }
     const lamp = headlightFields(st, a.sourceUrl, a.quote).length > 0 || isHeadlightText(a.page?.title);
-    const fit = target ? assessApplicability(a.page?.text, number, target, { fullPage: onPage }) : { level: 'ambiguous', reason: 'no target vehicle' };
+    const fit = target ? assessApplicability(a.page?.text, number, target, { fullPage: usable }) : { level: 'ambiguous', reason: 'no target vehicle' };
     findings.push({ url: a.sourceUrl, domain: a.domain, tier: sourceTier(a.domain, trusted.get(a.domain) ?? null, onPage), quote: a.quote.slice(0, 400), quote_on_page: onPage,
       designation: inQuote(f.designation) ? String(f.designation).slice(0, 120) : null, about: lamp ? 'headlight_leveling' : null,
-      applications: onPage ? (Array.isArray(f.applications) ? f.applications : []).filter((x: unknown) => typeof x === 'string').slice(0, 8) : [],
+      applications: usable ? (Array.isArray(f.applications) ? f.applications : []).filter((x: unknown) => typeof x === 'string').slice(0, 8) : [],
       dimensions, related_numbers: (Array.isArray(f.related_numbers) ? f.related_numbers : []).filter(inQuote).map(String).slice(0, 8), fit: fit.level, fit_reason: fit.reason });
   }
   const notEstablished: string[] = [];
-  const read = findings.filter((x) => x.quote_on_page);
+  const read = findings.filter((x) => x.quote_on_page && !isMarketplace(x.url));
   if (!findings.length) notEstablished.push('No page quoting this exact number was found.');
   else if (!read.length) notEstablished.push('No source page could be read, so nothing below is confirmed: these are search leads only.');
   if (!read.some((x) => x.tier === 'official_oem')) notEstablished.push('No official manufacturer page confirmed this number.');

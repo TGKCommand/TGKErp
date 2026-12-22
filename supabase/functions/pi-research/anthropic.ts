@@ -1,3 +1,4 @@
+import { matchQuote } from './quotematch.ts';
 // Anthropic Messages API with the web_search tool: pause_turn resume, result/error classification and finding validation.
 // Nothing here invents data: a finding is accepted only if its URL really appeared in the search results, its quote is
 // present, and (for numbers) the number appears in the quote.
@@ -207,17 +208,12 @@ export function classifyComponent(modelValue: unknown, ...texts: (string | undef
 
 
 // ------------------------------------------------------------------------------------------------ page-based verification
-/** Every piece of the quote (pieces are split at "...", each >= 12 characters) occurs in the page text. */
-export function passageOnPage(quote: string, pageText: string): boolean {
-  const page = norm(pageText);
-  const pieces = quote.split(/\.{3}|\u2026/).map(norm).filter((x) => x.length >= 4);   // short pieces (a price, a number) must be on the page too
-  return pieces.some((p) => p.length >= 12) && pieces.every((p) => page.includes(p));
-}
+/** The quote is on the page: see quotematch.ts for what counts. */
+export function passageOnPage(quote: string, pageText: string): boolean { return matchQuote(quote, pageText).ok; }
 /** A short stretch of the page text around the quote, stored with the evidence so the exact supporting passage can be inspected later. */
 export function passageAround(quote: string, pageText: string, max = 400): string | null {
-  const first = quote.split(/\.{3}|\u2026/).map((x) => x.trim()).filter((x) => x.length >= 12)[0]; if (!first) return null;
-  const i = pageText.toLowerCase().indexOf(first.replace(/\s+/g, ' ').slice(0, 60).toLowerCase()); if (i < 0) return null;
-  return pageText.slice(Math.max(0, i - 60), Math.min(pageText.length, i + max - 60)).trim();
+  const m = matchQuote(quote, pageText); if (!m.ok) return null;
+  return pageText.slice(Math.max(0, m.start - 60), Math.min(pageText.length, Math.max(m.end + 60, m.start + max - 60))).trim();
 }
 export function basisFor(c: { quote: string; snippetCited?: boolean }, page: PageResult | null | undefined): Basis {
   if (page?.status === 'full_page') return passageOnPage(c.quote, page.text) ? 'full_page' : 'page_mismatch';

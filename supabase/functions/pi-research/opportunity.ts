@@ -1,6 +1,7 @@
 // Product opportunity engine (pure). Missing inputs stay missing: a component with no data is left out and the remaining
 // weights are renormalised, and the result reports how much of the scoring rested on real data.
 import { isTgkOwned } from './exclusions.ts';
+import { isMarketplace } from './marketplace.ts';
 import { domainOf } from './anthropic.ts';
 
 export interface OppInputs {
@@ -126,7 +127,7 @@ const USABLE_COMPONENTS = new Set(['link_rod', 'sensor_with_link']);   // unknow
 export function prepareInputs(inp: OppInputs): OppInputs {
   return { ...inp,
     vehicle_parts: inp.vehicle_parts.filter((vp) => USABLE_COMPONENTS.has(String(vp.component)) && vp.applicability === 'confirmed'),   // fitment for THIS vehicle must be explicitly confirmed on the source page
-    competitors: inp.competitors.filter((c) => !isTgkOwned({ name: c.name, manufacturer: c.manufacturer, url: c.url })).map((c) => (c.price_verified === true ? c : { ...c, price: null })) };
+    competitors: inp.competitors.filter((c) => !isTgkOwned({ name: c.name, manufacturer: c.manufacturer, url: c.url })).map((c) => (c.price_verified === true && !isMarketplace(c.url) ? c : { ...c, price: null })) };
 }
 
 export interface GateResult {

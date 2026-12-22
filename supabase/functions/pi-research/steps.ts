@@ -5,6 +5,8 @@ import { StepError, StepDefer } from './types.ts';
 import { alnum, basisFor, checkFindings, classifyFromPassage, headlightFields, passageAround, urlKey, UNKNOWN_COMPONENT_CAP, classify, confidenceFor, evidenceTypeFor, httpToStepError, numberInQuote, parseFindings, runWebSearch, URL_ONLY_CAP } from './anthropic.ts';
 import type { Checked, SearchState } from './anthropic.ts';
 import { isHeadlightText, tierCounts } from './anthropic.ts';
+import { isMarketplace } from './marketplace.ts';
+import { hasExactNumber, matchQuote } from './quotematch.ts';
 import { assessSource } from './relevance.ts';
 import { categoryFor, SYSTEM_PROMPT } from './categories.ts';
 import type { VehicleQuery } from './categories.ts';
@@ -85,7 +87,7 @@ export async function verifyPages(ctx: Ctx, accepted: Checked[]) {
            : ctx.signal?.aborted ? inaccessible(a.sourceUrl, 'step time ran out; not fetched') : await ctx.cfg.pageFetch(a.sourceUrl, ctx.signal);
       cache.set(key, page);
     }
-    a.page = page; a.basis = basisFor(a, page); a.mode = a.basis === 'full_page' ? 'quote_verified' : 'url_only';
+    a.page = page; a.basis = basisFor(a, page); a.mode = a.basis === 'full_page' && !isMarketplace(a.sourceUrl) ? 'quote_verified' : 'url_only';
   }
   const basisCounts: Record<string, number> = {}; for (const a of accepted) basisCounts[a.basis!] = (basisCounts[a.basis!] ?? 0) + 1;
   return { basisCounts, pages: [...cache.entries()].map(([k, p]) => ({ url: p.final_url, status: p.status, http_status: p.http_status, reason: p.reason, title: p.title })).slice(0, 20) };
@@ -93,7 +95,15 @@ export async function verifyPages(ctx: Ctx, accepted: Checked[]) {
 /** What goes into evidence.extracted so every finding can be traced to the page, the retrieval time and the passage. */
 function provenance(a: Checked, extra: Record<string, unknown> = {}) {
   return { basis: a.basis, page_title: a.page?.title ?? null, page_http_status: a.page?.http_status ?? null, fetch_reason: a.page?.reason ?? null, retrieved_at: a.page?.retrieved_at ?? null,
-           passage: a.basis === 'full_page' && a.page ? passageAround(a.quote, a.page.text) : null, ...extra };
+           passage: a.basis === 'full_page' && a.page ? passageAround(a.quote, a.page.text) : null,
+           quote_problem: a.basis === 'page_mismatch' && a.page ? matchQuote(a.quote, a.page.text).reason : null, ...(isMarketplace(a.sourceUrl) ? { source_class: 'unverified_lead' } : {}), ...extra };
+}
+/** A marketplace listing is kept, with its link and quote, as unverified evidence. No part, fitment, specification, classification or price is created from it. */
+async function keepLead(ctx: Ctx, projectId: string, a: Checked, claim: string) {
+  const src = await call(ctx.db, 'pi_ingest_source', { url: a.sourceUrl, title: a.page?.title ?? undefined, source_type: 'other' });
+  await call(ctx.db, 'pi_ingest_evidence', { source_id: src.id, project_id: projectId, evidence_type: 'ai_summary', claim: `unverified lead: ${claim}`.slice(0, 200), quote: a.quote,
+    confidence: confidenceFor('url_only', 'ai_summary', null), extracted: { mode: 'url_only', component: 'unknown', ...provenance(a) } });
+  return { url: a.sourceUrl, quote: a.quote.slice(0, 300), claim: claim.slice(0, 160) };
 }
 /** What the search tool returned, kept in the step output for diagnosis only. It is never stored as a source or as evidence. */
 const discovered = (st: SearchState) => st.results.slice(0, 25).map((r) => ({ url: r.url.slice(0, 300), title: r.title.slice(0, 160) }));
@@ -168,7 +178,7 @@ async function ingestPartFindings(ctx: Ctx, c: ClaimedStep, st: SearchState, o: 
   const pv = await verifyPages(ctx, accepted);
   const appl = { confirmed: 0, family_only: 0, ambiguous: 0 };
   const log = (reason: string, f: any) => rejected.push({ finding: f, reason });
-  let conflicts = 0, unverified = 0, ingested = 0, droppedSpecs = 0, sensorWithLink = 0, unknownComponent = 0, preserved = 0, withheld = 0; const keptBasis: { basis?: string | null }[] = []; const partIds: string[] = [];
+  let conflicts = 0, unverified = 0, ingested = 0, droppedSpecs = 0, sensorWithLink = 0, unknownComponent = 0, preserved = 0, withheld = 0; const keptBasis: { basis?: string | null }[] = []; const partIds: string[] = []; const leads: unknown[] = [];
   for (const a of accepted) {
     const f = a.finding;
     if (cfg.functionField && !cfg.functionField.allowed.includes(String(f[cfg.functionField.field]))) { log(`wrong function "${f[cfg.functionField.field]}" - only ${cfg.functionField.allowed.join('/')} accepted`, f); continue; }
@@ -189,7 +199,8 @@ async function ingestPartFindings(ctx: Ctx, c: ClaimedStep, st: SearchState, o: 
       if (!rel.ok) { log(`irrelevant source: ${rel.reason}`, f); continue; }
     }
     const number = String(f.part_number ?? '').trim();
-    if (alnum(number).length < 5 || !alnum(a.quote).includes(alnum(number))) { log('part number is missing or not present in the quote', f); continue; }
+    if (alnum(number).length < 5 || !hasExactNumber(a.quote, number)) { log('part number is missing or not present in the quote', f); continue; }
+    if (isMarketplace(a.sourceUrl)) { leads.push(await keepLead(ctx, c.project.id, a, number)); continue; }
     if (!['oem', 'aftermarket'].includes(f.part_kind)) { log('part_kind must be oem or aftermarket', f); continue; }
     const trusted: string | null = await call(ctx.db, 'pi_trusted_domain', { domain: a.domain });
     const etype = evidenceTypeFor(a.mode, trusted, f.source_kind);
@@ -222,7 +233,7 @@ async function ingestPartFindings(ctx: Ctx, c: ClaimedStep, st: SearchState, o: 
     ingested++;
   }
   const outcome = classify({ searches: st.searches, resultCount: st.results.length, errors: st.errors, accepted: ingested, rejected: rejected.length, conflicts, unverified });
-  const summary = { outcome, discovered_urls: discovered(st), searches: st.searches, results: st.results.length, search_errors: st.errors, accepted: ingested, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), evidence_basis: pv.basisCounts, pages_checked: pv.pages, applicability: appl, dropped_specs: droppedSpecs, conflicts, unverified, sensor_with_link: sensorWithLink, unknown_component: unknownComponent, preserved_classification: preserved, promotion_withheld: withheld, evidence_tiers: tierCounts(keptBasis, st.results.length), url_only_confidence_cap: URL_ONLY_CAP };
+  const summary = { outcome, unverified_leads: leads, discovered_urls: discovered(st), searches: st.searches, results: st.results.length, search_errors: st.errors, accepted: ingested, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), evidence_basis: pv.basisCounts, pages_checked: pv.pages, applicability: appl, dropped_specs: droppedSpecs, conflicts, unverified, sensor_with_link: sensorWithLink, unknown_component: unknownComponent, preserved_classification: preserved, promotion_withheld: withheld, evidence_tiers: tierCounts(keptBasis, st.results.length), url_only_confidence_cap: URL_ONLY_CAP };
   return { outcome, summary, partIds: [...new Set(partIds)].slice(0, 40) };
 }
 const sourceType = (etype: string, kind: unknown) => etype === 'manufacturer' ? 'manufacturer' : etype === 'oem_doc' ? 'oem_doc' : ['retailer', 'forum', 'spec_database'].includes(String(kind)) ? String(kind) : 'other';
@@ -236,7 +247,7 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   const { accepted, rejected } = checkFindings(parsed ?? [], st);
   const pv = await verifyPages(ctx, accepted);
   const target = targetOf(inp.vehicle);
-  const ids: { id: string; dims: Record<string, any> }[] = []; let unverified = 0, droppedPrices = 0, ingested = 0, priceChanges = 0, excludedTgk = 0, linked = 0, preservedC = 0; const tierRows: { basis?: string | null }[] = [];
+  const ids: { id: string; dims: Record<string, any> }[] = []; let unverified = 0, droppedPrices = 0, ingested = 0, priceChanges = 0, excludedTgk = 0, linked = 0, preservedC = 0; const tierRows: { basis?: string | null }[] = []; const leads: unknown[] = [];
   const classes: Record<string, number> = { link_rod: 0, sensor_with_link: 0, unknown: 0 };
   for (const a of accepted) {
     const f = a.finding; const verified = a.basis === 'full_page';
@@ -251,6 +262,7 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
       component = cc.component; classes[component] = (classes[component] ?? 0) + 1;
     }
     if (!f.name) { rejected.push({ finding: f, reason: 'no product name' }); continue; }
+    if (isMarketplace(a.sourceUrl)) { leads.push(await keepLead(ctx, c.project.id, a, `marketplace listing: ${f.name}`)); continue; }
     if (cfg.functionField) {
       const rel = assessSource({ url: a.sourceUrl, title: a.page?.title ?? null }, a.quote, target);
       if (!rel.ok) { rejected.push({ finding: f, reason: `irrelevant source: ${rel.reason}` }); continue; }
@@ -287,7 +299,7 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   await call(ctx.db, 'pi_record_coverage', { vehicle_id: inp.vehicle_id, topic: 'competitors', outcome, project_id: c.project.id });
   if (outcome === 'search_failed') fail('search_failed', 'competitor search failed: ' + st.errors.join(','));
   if (outcome === 'source_unavailable') fail('source_unavailable', 'search service unavailable', 120);
-  return { outcome, output: { outcome, discovered_urls: discovered(st), competitors: ingested, linked_to_target: linked, components: classes, preserved_classification: preservedC, evidence_tiers: tierCounts(tierRows, st.results.length), evidence_basis: pv.basisCounts, pages_checked: pv.pages, excluded_tgk: excludedTgk, price_changes: priceChanges, dropped_prices: droppedPrices, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), search_errors: st.errors } };
+  return { outcome, output: { outcome, unverified_leads: leads, discovered_urls: discovered(st), competitors: ingested, linked_to_target: linked, components: classes, preserved_classification: preservedC, evidence_tiers: tierCounts(tierRows, st.results.length), evidence_basis: pv.basisCounts, pages_checked: pv.pages, excluded_tgk: excludedTgk, price_changes: priceChanges, dropped_prices: droppedPrices, rejected: rejected.map((r) => r.reason), rejected_detail: detail(rejected), search_errors: st.errors } };
 }
 
 // ------------------------------------------------------------------------------------------------ cross-reference
