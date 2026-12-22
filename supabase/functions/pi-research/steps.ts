@@ -304,8 +304,11 @@ async function competitorSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
     if (verified && genuine) for (const [k, val] of Object.entries(f.dimensions ?? {})) { if (typeof val === 'number' && numberInQuote(val, a.quote)) dims[k] = val; else if (typeof val === 'string' && alnum(a.quote).includes(alnum(val))) dims[k] = val; }
     const comp = await call(ctx.db, 'pi_ingest_competitor', { name: String(f.name), manufacturer: f.manufacturer ?? null, part_number: f.part_number ?? null, url: a.sourceUrl, price, currency: price != null ? priced.currency : null,
       claimed_fitment: known && genuine && fitment.status === 'verified' ? fitment.quote : null, adjustability: verified && genuine ? f.adjustability ?? null : null, materials: verified && genuine ? f.materials ?? null : null, dimensions: dims,
-      source_id: src.id, project_id: c.project.id, component, applicability: fit?.level ?? 'ambiguous', evidence_id: ev.id, basis: a.basis,
+      source_id: src.id, project_id: c.project.id, component: known || component == null ? component : 'unknown', applicability: fit?.level ?? 'ambiguous', evidence_id: ev.id, basis: a.basis,
       vehicle_ids: known && genuine && fit?.level === 'confirmed' ? [inp.vehicle_id] : [] });
+    if (comp.held) {   // possibly a protected record under another listing: nothing was saved, an administrator decides
+      rejected.push({ finding: f, reason: 'held for review: may be a protected product' }); continue;
+    }
     if (known && genuine && fit?.level === 'confirmed') linked++;
     if (comp.price_changed) priceChanges++;
     if (comp.preserved_classification) preservedC++;

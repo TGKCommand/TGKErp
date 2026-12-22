@@ -7,7 +7,7 @@ do $$ declare proj uuid; vx jsonb; pc jsonb; src jsonb; ev1 jsonb; ev2 jsonb; vp
   vx := pi_ingest_vehicle(jsonb_build_object('make', 'Audi', 'model', 'Preserve A8', 'project_id', proj));
   pc := pi_ingest_part(jsonb_build_object('number', 'P9A-KEEP-1', 'kind', 'oem', 'manufacturer', 'Audi', 'manufacturer_kind', 'oem', 'project_id', proj));
   src := pi_ingest_source('{"url":"https://p9a.example/p","source_type":"retailer"}');
-  ev1 := pi_ingest_evidence(jsonb_build_object('source_id', src->>'id', 'project_id', proj, 'evidence_type', 'retailer', 'claim', 'classified earlier', 'quote', 'P9A-KEEP-1 sensor with link', 'confidence', 70));
+  ev1 := pi_ingest_evidence(jsonb_build_object('source_id', src->>'id', 'project_id', proj, 'evidence_type', 'retailer', 'claim', 'classified earlier', 'quote', 'P9A-KEEP-1 sensor with link', 'confidence', 70, 'extracted', '{"basis":"full_page","fields":{"identity":{"status":"verified"}}}'::jsonb));
   ev2 := pi_ingest_evidence(jsonb_build_object('source_id', src->>'id', 'project_id', proj, 'evidence_type', 'ai_summary', 'claim', 'later snippet-only run', 'quote', 'P9A-KEEP-1 listed', 'confidence', 30));
   vp := pi_ingest_vehicle_part(jsonb_build_object('vehicle_id', vx->>'id', 'part_number_id', pc->>'id', 'position', 'rear', 'evidence_id', ev1->>'id', 'component', 'sensor_with_link'));
   -- 1. classification preservation

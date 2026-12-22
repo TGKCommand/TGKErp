@@ -91,9 +91,10 @@ test('pipeline: separate SKU stored, no USD for an unstated currency, marketplac
 });
 
 test('database: unclassified rows can be classified from a fetched page; conflicts and weaker evidence cannot; currency is never invented', async () => {
-  const ing = (url: string, o: Record<string, unknown>) => sql(`select pi_ingest_competitor('${JSON.stringify({ name: 'R', url, ...o })}'::jsonb)`);
+  const ing = (url: string, o: Record<string, unknown>) => sql(`select pi_ingest_competitor('${JSON.stringify({ name: 'R', url, evidence_id: ev, ...o })}'::jsonb)`);
   const row = (url: string) => sql(`select component || '|' || coalesce(price::text,'none') || '|' || coalesce(currency,'none') from pi_competitor_products where url = '${url}'`);
   const u = 'https://db.example/a';
+  const ev = await sql(`insert into pi_evidence (evidence_type, claim, confidence, extracted) values ('manual_note', 'db identity', 70, '{"basis":"full_page","fields":{"identity":{"status":"verified"}}}') returning id`);
   await ing(u, { component: 'unknown', basis: 'search_snippet' }); assert.equal(await row(u), 'unknown|none|none');
   await ing(u, { component: 'link_rod', basis: 'search_snippet' }); assert.equal(await row(u), 'unknown|none|none', 'unverified evidence cannot classify');
   await ing(u, { component: 'link_rod', basis: 'full_page', price: 10 }); assert.equal(await row(u), 'link_rod|none|none', 'a price without a currency is not stored');
