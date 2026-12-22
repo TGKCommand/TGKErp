@@ -1,7 +1,7 @@
 -- PIC: (1) a missing currency stays unknown (no USD default) and a price without a currency is not stored;
 -- (2) a competitor row that was never classified can be classified later from a fetched page. A row that is 'unknown'
 --     because two positive classes disagreed is marked and stays 'unknown'. Vehicle parts are unchanged.
--- Not applied anywhere by this commit. Existing rows are not rewritten.
+-- Applied to the sandbox 2026-12-22. Not applied to production. Existing rows are not rewritten.
 alter table pi_competitor_products alter column currency drop default;
 alter table pi_competitor_products add column if not exists component_conflict boolean not null default false;
 create or replace function pi_ingest_competitor(p jsonb) returns jsonb language plpgsql as $$
