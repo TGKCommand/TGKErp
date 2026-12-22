@@ -14,18 +14,19 @@ MIG7="../../migrations/20261221000600_pi_component_trusted_inputs.sql"
 MIG8="../../migrations/20261221000700_pi_applicability_scoped_opportunity.sql"
 MIG9="../../migrations/20261221000800_pi_staff_requires_role.sql"
 MIG10="../../migrations/20261221000900_pi_preserve_classification.sql"
+MIG11="../../migrations/20261222001000_pi_rod_measurements.sql"
 psql -qX -d postgres -c "drop database if exists pi_test" -c "create database pi_test"
 P="psql -qX -v ON_ERROR_STOP=1 -d pi_test"
 $P -f 00_supabase_stub.sql
 echo "--- migration, first run";  PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG"
 echo "--- migration, second run (must be harmless)"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG"
-echo "--- stage 2 migration, twice"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG2"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG2"; for i in 1 2; do PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG3"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG4"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG5"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG6"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG7"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG8"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG9"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG10"; done
+echo "--- stage 2 migration, twice"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG2"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG2"; for i in 1 2; do PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG3"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG4"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG5"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG6"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG7"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG8"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG9"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG10"; PGOPTIONS="-c client_min_messages=warning" $P -f "$MIG11"; done
 echo "--- static check: migration only touches pi_ objects"
 if grep -n -i -E '^\s*(alter table|drop table|truncate|delete from|update|insert into|create table( if not exists)?)\s+("?public"?\.)?"?(parts|assemblies|sales|purchases|po_lines|bom_lines|boms|dealers|profiles|fit_[a-z_]+|workspace|inv_corrections|audit_log|tickets|team_members)\b' "$MIG"; then
   echo "FAIL: migration writes to a non-pi table"; exit 1; fi
 echo "ok"
 echo "--- legacy importer (separate from the eight core migrations)"; PGOPTIONS="-c client_min_messages=warning" $P -f ../../pi-release/legacy_import.sql
-echo "--- tests"; for f in 10_schema_tests.sql 20_queue_tests.sql 30_ingest_tests.sql 40_staff_role_tests.sql 50_preserve_tests.sql 60_legacy_import_tests.sql; do $P -f $f 2>&1 | grep -E 'PASS|FAIL|ERROR|ALL [A-Z]+ TESTS' | sed 's/^psql:[^ ]* //'; done
+echo "--- tests"; for f in 10_schema_tests.sql 20_queue_tests.sql 30_ingest_tests.sql 40_staff_role_tests.sql 50_preserve_tests.sql 60_legacy_import_tests.sql 70_measurement_tests.sql; do $P -f $f 2>&1 | grep -E 'PASS|FAIL|ERROR|ALL [A-Z]+ TESTS' | sed 's/^psql:[^ ]* //'; done
 echo "--- commit-time behaviour (real transactions)"
 fail=0
 expect_fail() { if $P -c "$2" >/dev/null 2>&1; then echo "FAIL: $1 (committed)"; fail=1; else echo "PASS  $1"; fi; }
@@ -41,7 +42,7 @@ expect_ok "commit accepted: application and its evidence in one transaction" \
 echo "--- research engine (TypeScript, mocked Anthropic, real Postgres)"
 psql -qX -d postgres -c "drop database if exists pi_test_engine" -c "create database pi_test_engine"
 PE="psql -qX -v ON_ERROR_STOP=1 -d pi_test_engine"
-$PE -f 00_supabase_stub.sql; for m in "$MIG" "$MIG2" "$MIG3" "$MIG4" "$MIG5" "$MIG6" "$MIG7" "$MIG8" "$MIG9" "$MIG10"; do PGOPTIONS="-c client_min_messages=warning" $PE -f "$m"; done
+$PE -f 00_supabase_stub.sql; for m in "$MIG" "$MIG2" "$MIG3" "$MIG4" "$MIG5" "$MIG6" "$MIG7" "$MIG8" "$MIG9" "$MIG10" "$MIG11"; do PGOPTIONS="-c client_min_messages=warning" $PE -f "$m"; done
 if PI_TEST_DB=pi_test_engine node --experimental-strip-types --disable-warning=ExperimentalWarning --test --test-concurrency=1 engine/*.test.ts 2>&1 | tee /tmp/pi_engine_tests.log | grep -E "^(✔|✖|# (pass|fail))|not ok" ; then :; fi
 grep -q "^# fail 0" /tmp/pi_engine_tests.log || { echo "FAIL: engine tests"; fail=1; }
 [ "$fail" = 0 ] && echo "ALL TESTS PASSED" || { echo "SOME TESTS FAILED"; exit 1; }

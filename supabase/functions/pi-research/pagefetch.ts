@@ -42,18 +42,40 @@ export function htmlToText(html: string): { title: string | null; text: string }
   return { title: t ? dec(t).replace(/\s+/g, ' ').trim().slice(0, 300) || null : null, text: dec(body).replace(/\s+/g, ' ').replace(/(\|\s*)+/g, '| ').trim().slice(0, MAX_TEXT) };
 }
 
-/** Minimal robots.txt: the "User-agent: *" and TGK-PartsIntel groups, Disallow prefixes only. An unreadable robots.txt means no restriction was published. */
+/** robots.txt as RFC 9309 defines it: consecutive user-agent lines share one group; a group naming this crawler replaces the "*" group;
+ *  "*" matches any run of characters and a trailing "$" anchors the end; the longest matching rule wins and Allow wins a tie. Nothing published = allowed. */
 export function robotsAllows(robots: string, path: string): boolean {
-  let applies = false, any = false; const dis: string[] = [], allow: string[] = [];
-  for (const raw of robots.split(/\r?\n/)) {
+  type Rule = { allow: boolean; pattern: string };
+  const own: Rule[] = [], any: Rule[] = []; let named = false;
+  let agents: string[] = [], inRules = false;
+  for (const raw of robots.replace(/^\uFEFF/, '').split(/\r?\n|\r/)) {
     const line = raw.replace(/#.*/, '').trim(); const i = line.indexOf(':'); if (i < 0) continue;
     const k = line.slice(0, i).trim().toLowerCase(), v = line.slice(i + 1).trim();
-    if (k === 'user-agent') { if (any && !applies) { /* a new group starts */ } applies = v === '*' || /tgk-partsintel/i.test(v); any = true; }
-    else if (applies && k === 'disallow' && v) dis.push(v);
-    else if (applies && k === 'allow' && v) allow.push(v);
+    if (k === 'user-agent') { if (inRules) { agents = []; inRules = false; } agents.push(v.toLowerCase()); if (v.toLowerCase().startsWith('tgk-partsintel')) named = true; continue; }
+    if (k !== 'allow' && k !== 'disallow') continue;
+    inRules = true; if (!v) continue;
+    const rule = { allow: k === 'allow', pattern: v };
+    if (agents.some((a) => a.startsWith('tgk-partsintel'))) own.push(rule);
+    if (agents.includes('*')) any.push(rule);
   }
-  const longest = (l: string[]) => l.filter((p) => path.startsWith(p.replace(/\*.*$/, ''))).reduce((m, p) => Math.max(m, p.length), -1);
-  return longest(dis) <= longest(allow) || longest(dis) < 0;
+  let best: Rule | null = null;
+  for (const r of named ? own : any) {
+    if (!robotsMatch(r.pattern, path)) continue;
+    if (!best || r.pattern.length > best.pattern.length || (r.pattern.length === best.pattern.length && r.allow)) best = r;
+  }
+  return !best || best.allow;
+}
+/** Linear wildcard match (no regular expression built from site-supplied text, so a hostile file cannot stall the worker). */
+export function robotsMatch(pattern: string, path: string): boolean {
+  const anchored = pattern.endsWith('$'); const parts = (anchored ? pattern.slice(0, -1) : pattern).split('*');
+  if (!path.startsWith(parts[0])) return false;
+  let at = parts[0].length;
+  for (let i = 1; i < parts.length; i++) {
+    const seg = parts[i];
+    if (anchored && i === parts.length - 1) return path.length - seg.length >= at && path.endsWith(seg);
+    const j = path.indexOf(seg, at); if (j < 0) return false; at = j + seg.length;
+  }
+  return !anchored || at === path.length;
 }
 
 const bad = (url: string, reason: string, http: number | null = null): PageResult => ({ status: 'inaccessible', reason, http_status: http, final_url: url, title: null, text: '', retrieved_at: new Date().toISOString() });
@@ -74,7 +96,7 @@ export function makePageFetch(fetchFn: typeof fetch = fetch): PageFetch {
         const u = new URL(url);
         if (!robotsCache.has(u.origin)) {
           let txt: string | null = null;
-          try { const r = await get(u.origin + '/robots.txt', signal, 'text/plain'); if (r.status === 200) txt = (await r.text()).slice(0, 200_000); } catch { /* unreadable robots.txt: nothing published */ }
+          try { const r = await get(u.origin + '/robots.txt', signal, 'text/plain'); if (r.status === 200) txt = (await r.text()).slice(0, 500_000); else if (r.status >= 500) txt = 'User-agent: *\nDisallow: /'; } catch { /* unreachable robots.txt: the page request that follows fails the same way */ }
           robotsCache.set(u.origin, txt);
         }
         const robots = robotsCache.get(u.origin);

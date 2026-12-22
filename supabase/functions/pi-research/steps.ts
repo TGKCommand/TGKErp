@@ -14,6 +14,7 @@ import { priceFromQuote, similarity } from './competitor.ts';
 import { evaluate } from './opportunity.ts';
 import type { OppInputs } from './opportunity.ts';
 import { isTgkOwned } from './exclusions.ts';
+import { buildNotes, lookupPrompt, MAX_LOOKUPS, numberVariants } from './partlookup.ts';
 import { assessApplicability } from './applicability.ts';
 import type { Target } from './applicability.ts';
 import type { PageResult } from './pagefetch.ts';
@@ -30,7 +31,7 @@ export async function call<T = any>(db: Db, name: string, p: unknown): Promise<T
 }
 
 export const HANDLERS: Record<string, (ctx: Ctx, c: ClaimedStep) => Promise<StepResult>> = {
-  plan, oem_official: oemOfficial, oem_search: oemSearch, refresh_lookup: refreshLookup, competitor_search: competitorSearch, crossref, opportunity, report,
+  plan, part_lookup: partLookup, oem_official: oemOfficial, oem_search: oemSearch, refresh_lookup: refreshLookup, competitor_search: competitorSearch, crossref, opportunity, report,
 };
 
 // ------------------------------------------------------------------------------------------------ plan
@@ -48,8 +49,10 @@ async function plan(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   let reuse: any[] = [];
   if (numbers.length) reuse = await call(ctx.db, 'pi_reuse_lookup', { part_numbers: numbers });
   const stale = reuse.flatMap((r) => r.specs).filter((s: any) => s.is_stale).length;
+  const official = ctx.cfg.officialSearch !== false && officialDomains(inp.make).length > 0;
+  const lookups = numbers.filter((n) => alnum(String(n)).length >= 5).slice(0, MAX_LOOKUPS).map((n) => ({ kind: 'part_lookup', optional: true, input: { number: String(n).slice(0, 40), vehicle: pickVehicle(inp) } }));
   return { outcome: 'completed', output: { vehicle_id: veh.id, vehicle_existing: veh.existing, reused_parts: reuse.length, stale_specs: stale },
-           enqueue: [...(ctx.cfg.officialSearch !== false ? [{ kind: 'oem_official', optional: true, input: { vehicle_id: veh.id, vehicle: pickVehicle(inp), numbers } }] : []), { kind: 'oem_search', input: { vehicle_id: veh.id, vehicle: pickVehicle(inp), numbers } }] };
+           enqueue: [...lookups, ...(official ? [{ kind: 'oem_official', optional: true, input: { vehicle_id: veh.id, vehicle: pickVehicle(inp), numbers } }] : []), { kind: 'oem_search', input: { vehicle_id: veh.id, vehicle: pickVehicle(inp), numbers } }] };
 }
 const pickVehicle = (i: any): VehicleQuery => ({ make: i.make, model: i.model, chassis_code: i.chassis_code ?? null, year_from: i.year_from ?? null, year_to: i.year_to ?? null, suspension_system: i.suspension_system ?? null, region: i.region ?? null });
 
@@ -111,16 +114,20 @@ async function oemSearch(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
                      { kind: 'opportunity', optional: true, input: { vehicle_id: inp.vehicle_id } }, { kind: 'report' }] };
 }
 
-/** Official sources first: a search restricted (by the search tool itself) to the manufacturer and the official parts catalog. Same gates as every other finding; nothing is trusted more because of where it was found
- *  except through the trusted-domain table. If these sites give nothing, or the step fails, the general search still runs next. */
-export const OFFICIAL_DOMAINS = ['audi.com', 'audiusa.com', 'volkswagen.com'];   // audiusa.com includes parts.audiusa.com
+/** Official sources first: a search restricted (by the search tool itself) to the maker of the vehicle and its official parts catalog. Restricting a search grants no trust: what a domain is
+ *  worth still comes only from the trusted-domain table. A make that is not listed here gets no official step. If these sites give nothing, the general search still runs next. */
+export const OFFICIAL_BY_MAKE: Record<string, string[]> = {
+  audi: ['audi.com', 'audiusa.com', 'volkswagen.com'], volkswagen: ['volkswagen.com', 'vw.com'], vw: ['volkswagen.com', 'vw.com'], porsche: ['porsche.com'],
+};
+export const officialDomains = (make: string | null | undefined): string[] => OFFICIAL_BY_MAKE[String(make ?? '').trim().toLowerCase()] ?? [];
 async function oemOfficial(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   const inp = c.step.input; const slug = await ctx.categorySlug(); const cfg = categoryFor(slug); const v: VehicleQuery = inp.vehicle;
-  const st = await search(ctx, c, cfg.oemPrompt(v, inp.numbers ?? []) + ' Use ONLY the official manufacturer and official parts-catalog sites you are allowed to search; if they do not state it, report nothing.', OFFICIAL_DOMAINS);
+  const domains = officialDomains(v.make);
+  const st = await search(ctx, c, cfg.oemPrompt(v, inp.numbers ?? []) + ' Use ONLY the official manufacturer and official parts-catalog sites you are allowed to search; if they do not state it, report nothing.', domains);
   const res = await ingestPartFindings(ctx, c, st, { vehicleId: inp.vehicle_id, topic: null, target: targetOf(v) });
   if (res.outcome === 'search_failed') fail('search_failed', 'the official-source search did not run or returned an error: ' + st.errors.join(','));
   if (res.outcome === 'source_unavailable') fail('source_unavailable', 'the search service was unavailable: ' + st.errors.join(','), 120);
-  return { outcome: res.outcome, output: { ...res.summary, official_only: true, domains: OFFICIAL_DOMAINS } };
+  return { outcome: res.outcome, output: { ...res.summary, official_only: true, domains } };
 }
 
 async function refreshLookup(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
@@ -131,6 +138,26 @@ async function refreshLookup(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
   if (res.outcome === 'search_failed') fail('search_failed', 'refresh search failed: ' + st.errors.join(','));
   if (res.outcome === 'source_unavailable') fail('source_unavailable', 'search service unavailable', 120);
   return { outcome: res.outcome, output: res.summary };
+}
+
+// ------------------------------------------------------------------------------------------------ one known part number
+/** Research notes about ONE number the user supplied: what pages call it, where it is said to fit, what is stated about it. The notes live in the step output only.
+ *  Nothing here creates or changes a part, classification, fitment, evidence or confidence record. */
+async function partLookup(ctx: Ctx, c: ClaimedStep): Promise<StepResult> {
+  const number: string = c.step.input.number; const v: VehicleQuery | undefined = c.step.input.vehicle;
+  const st = await search(ctx, c, lookupPrompt(number, v));
+  const parsed = parseFindings(st.text);
+  if (parsed === null && st.results.length > 0) throw new StepError('the model did not return findings in the required json format', { retryable: true });
+  const { accepted, rejected } = checkFindings(parsed ?? [], st);
+  const pv = await verifyPages(ctx, accepted);
+  const trusted = new Map<string, string | null>();
+  for (const a of accepted) if (!trusted.has(a.domain)) trusted.set(a.domain, await call(ctx.db, 'pi_trusted_domain', { domain: a.domain }));
+  const notes = buildNotes(number, accepted, st, trusted, targetOf(v));
+  const outcome = classify({ searches: st.searches, resultCount: st.results.length, errors: st.errors, accepted: notes.findings.length, rejected: rejected.length + notes.rejected.length, conflicts: 0, unverified: notes.findings.filter((f) => !f.quote_on_page).length });
+  if (outcome === 'search_failed') fail('search_failed', 'the part-number search did not run or returned an error: ' + st.errors.join(','));
+  if (outcome === 'source_unavailable') fail('source_unavailable', 'the search service was unavailable: ' + st.errors.join(','), 120);
+  return { outcome, output: { outcome, number, searched_as: numberVariants(number), searches: st.searches, results: st.results.length, lookup: notes.findings,
+    not_established: notes.notEstablished, rejected_detail: [...detail(rejected), ...notes.rejected], pages_checked: pv.pages, evidence_basis: pv.basisCounts, discovered_urls: discovered(st) } };
 }
 
 async function ingestPartFindings(ctx: Ctx, c: ClaimedStep, st: SearchState, o: { vehicleId: string | null; topic: string | null; target?: Target | null }) {

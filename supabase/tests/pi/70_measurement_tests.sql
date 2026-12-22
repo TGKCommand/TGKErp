@@ -1,0 +1,30 @@
+-- Rod measurement history (migration 1000). Needs 10_schema_tests.sql and 40_staff_role_tests.sql to have run (t.* helpers, users).
+do $$ declare adm uuid := '00000000-0000-0000-0000-0000000000a1'; wh uuid := '00000000-0000-0000-0000-0000000000b1'; b uuid; r uuid; other uuid; before text;
+  q text; n int;
+begin
+  insert into pi_import_batches (tool, counts) values ('lowering_link', '{}') returning id into b;
+  insert into pi_legacy_records (batch_id, tool, legacy_id, payload, outcome) values (b, 'lowering_link', 'm1', '{"lenF":95,"thread":"M6"}', 'imported') returning id into r;
+  insert into pi_legacy_records (batch_id, tool, legacy_id, payload, outcome) values (b, 'motor_mount', 'm2', '{}', 'imported') returning id into other;
+  select md5(payload::text) into before from pi_legacy_records where id = r;
+  perform t.as_user(adm);
+  execute format($f$insert into pi_rod_measurements (record_id, field, event) values (%L,'length_front_mm','awaiting')$f$, r);
+  execute format($f$insert into pi_rod_measurements (record_id, field, event, value_num, measured_by, measured_on, entered_by, created_at) values (%L,'length_front_mm','measured',96.5,'Jon',current_date,%L,'2000-01-01')$f$, r, wh);
+  select count(*) into n from pi_rod_measurements where record_id = r and entered_by = adm and created_at > now() - interval '1 minute';
+  if n <> 2 then raise exception 'TEST FAILED: entered_by/created_at can be forged'; end if; raise notice 'PASS  who and when an entry was typed cannot be forged';
+  perform t.fails(format($f$insert into pi_rod_measurements (record_id, field, event, value_num, measured_on) values (%L,'length_front_mm','measured',96,current_date)$f$, r), 'a measurement needs who measured it', '23514');
+  perform t.fails(format($f$insert into pi_rod_measurements (record_id, field, event, value_num, measured_by) values (%L,'length_front_mm','measured',96,'J')$f$, r), 'a measurement needs a date', '23514');
+  perform t.fails(format($f$insert into pi_rod_measurements (record_id, field, event, value_num, measured_by, measured_on) values (%L,'thread','measured',6,'J',current_date)$f$, r), 'a thread is text, not a number', '23514');
+  perform t.fails(format($f$insert into pi_rod_measurements (record_id, field, event, value_num) values (%L,'length_front_mm','awaiting',9)$f$, r), 'a request carries no value', '23514');
+  perform t.fails(format($f$insert into pi_rod_measurements (record_id, field, event) values (%L,'length_front_mm','awaiting')$f$, other), 'only lowering-link records', '23514');
+  perform t.fails($q$update pi_rod_measurements set value_num = 1$q$, 'no updates', '42501');
+  perform t.fails($q$delete from pi_rod_measurements$q$, 'no deletes', '42501');
+  perform t.as_super(); perform t.as_user(wh);
+  if (select count(*) from pi_rod_measurements where record_id = r) <> 2 then raise exception 'TEST FAILED: staff cannot read'; end if; raise notice 'PASS  staff reads the history';
+  perform t.fails(format($f$insert into pi_rod_measurements (record_id, field, event) values (%L,'thread','awaiting')$f$, r), 'non-admin staff cannot add', '42501');
+  perform t.as_super(); perform t.as_anon();
+  perform t.fails('select 1 from pi_rod_measurements', 'anon cannot read', '42501');
+  perform t.as_super();
+  perform t.fails($q$update pi_rod_measurements set value_num = 1$q$, 'no updates even for the database owner', '42501');
+  if (select md5(payload::text) from pi_legacy_records where id = r) <> before then raise exception 'TEST FAILED: original record changed'; end if; raise notice 'PASS  the original record is unchanged';
+  raise notice 'ALL MEASUREMENT TESTS PASSED';
+end $$;
