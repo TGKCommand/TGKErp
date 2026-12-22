@@ -7,8 +7,14 @@
 -- TRUST BOUNDARY: a holder of the service-role key (or whoever can deploy the research function) can write page fetches and
 -- evidence that look genuine. The database proves internal consistency, not that a page on the internet said it.
 
-LOCK TABLE pi_jobs, pi_job_steps IN EXCLUSIVE MODE;
+-- Run research_stop.sql first. Fails after 5s if a lock is held elsewhere; nothing is changed then.
+do $$ begin   -- inside DO so that the Supabase CLI, which sends a file as one batch without BEGIN, accepts it
+  perform set_config('lock_timeout', '5s', true);
+  lock table pi_jobs, pi_job_steps, pi_projects in access exclusive mode;
+end $$;
 do $$ begin   -- preflight: fail before anything changes
+  if not exists (select 1 from pg_locks where pid = pg_backend_pid() and relation = 'public.pi_jobs'::regclass and mode = 'AccessExclusiveLock' and granted) then
+    raise exception 'PI_MIGRATE: this script is not running as one transaction, so nothing may be changed'; end if;
   if to_regclass('public.pi_competitor_disputes') is null or to_regclass('public.pi_competitor_fit_locks') is null or to_regprocedure('public.pi_append_only()') is null then
     raise exception 'PI_MIGRATE: migrations 20261222003000 and 004000 must be applied first'; end if;
   if exists (select 1 from pi_jobs where status in ('queued', 'running')) then raise exception 'PI_MIGRATE: research jobs are queued or running'; end if;
@@ -30,7 +36,7 @@ do $$ begin
      where p.pronamespace = 'public'::regnamespace and p.proname like 'pi\_%' and a.grantee <> p.proowner;
   insert into pi_migration_005000_prestate (kind, obj, ddl)
     select 'trigger', c.relname || '.' || t.tgname, pg_get_triggerdef(t.oid) from pg_trigger t join pg_class c on c.oid = t.tgrelid
-     where c.relnamespace = 'public'::regnamespace and c.relname like 'pi\_%' and not t.tgisinternal;
+     where c.relnamespace = 'public'::regnamespace and c.relname like 'pi\_%' and not t.tgisinternal and t.tgname not like 'zz\_ops\_%';
   insert into pi_migration_005000_prestate (kind, obj, ddl)
     select 'policy', tablename || '.' || policyname, format('create policy %I on %I as %s for %s to %s', policyname, tablename, permissive, cmd, array_to_string(roles, ', '))
            || coalesce(' using (' || qual || ')', '') || coalesce(' with check (' || with_check || ')', '')
