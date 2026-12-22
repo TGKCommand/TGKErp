@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { tick } from '../../../functions/pi-research/engine.ts';
+import { seed, start, scripted, ok, findingsText, cfg, db, ageAll, one } from './helpers.ts';
 import { robotsAllows, robotsMatch } from '../../../functions/pi-research/pagefetch.ts';
 import { numberVariants, sourceTier, buildNotes } from '../../../functions/pi-research/partlookup.ts';
 import { officialDomains } from '../../../functions/pi-research/steps.ts';
@@ -53,4 +55,22 @@ test('lookup notes keep unread claims out', () => {
   const other = buildNotes('4H0941285G', [mk('full_page', 'https://x.com/2', 'Some other part 123456789 entirely')], st, new Map(), null);
   assert.equal(other.findings.length, 0);
   assert.equal(other.rejected.length, 1);
+});
+
+test('a known number runs its own lookup step and creates no part records', async () => {
+  await seed();
+  const url = 'https://parts.example.com/p/4H0941285Z';
+  const quote = 'Level sensor 4H0941285Z for Audi S6 2013';
+  const f = scripted((r) => String(r.body.messages[0].content).startsWith('Identify ONE')
+    ? ok({ results: [{ url, title: 'Level sensor' }], citations: [{ url, cited_text: quote }], text: findingsText([{ part_number: '4H0941285Z', designation: 'Level sensor', source_url: url, quote }]) })
+    : ok({ results: [], text: findingsText([]) }));
+  const before = await one('select count(*) from pi_part_numbers');
+  const j = await start({ make: 'Audi', model: 'S6 lookup', known_part_numbers: ['4H0941285Z'] });
+  for (let i = 0; i < 12; i++) { await ageAll(); if ((await tick(db, cfg(f.fetchFn), 60_000)).idle) break; }
+  const out = JSON.parse(await one(`select output from pi_job_steps where job_id = '${j.job_id}' and kind = 'part_lookup'`));
+  assert.equal(out.number, '4H0941285Z');
+  assert.equal(out.lookup.length, 1);
+  assert.equal(out.lookup[0].designation, 'Level sensor');
+  assert.equal(out.lookup[0].quote_on_page, true);
+  assert.equal(await one('select count(*) from pi_part_numbers'), before);
 });
