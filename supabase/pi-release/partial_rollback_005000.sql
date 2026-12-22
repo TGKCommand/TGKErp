@@ -5,6 +5,7 @@
 -- functions, the new columns (with the foreign key on fit_releases.evidence_id). Evidence named by the new tables stays undeletable.
 -- It reopens the gaps the reviews found: keep research jobs stopped afterwards.
 
+LOCK TABLE pi_jobs, pi_job_steps IN EXCLUSIVE MODE;
 do $$ begin
   if to_regclass('public.pi_migration_005000_prestate') is null or not exists (select 1 from pi_migration_005000_prestate) then
     raise exception 'PI_ROLLBACK: no snapshot, so nothing can be restored safely'; end if;

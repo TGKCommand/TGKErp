@@ -7,6 +7,7 @@
 -- TRUST BOUNDARY: a holder of the service-role key (or whoever can deploy the research function) can write page fetches and
 -- evidence that look genuine. The database proves internal consistency, not that a page on the internet said it.
 
+LOCK TABLE pi_jobs, pi_job_steps IN EXCLUSIVE MODE;
 do $$ begin   -- preflight: fail before anything changes
   if to_regclass('public.pi_competitor_disputes') is null or to_regclass('public.pi_competitor_fit_locks') is null or to_regprocedure('public.pi_append_only()') is null then
     raise exception 'PI_MIGRATE: migrations 20261222003000 and 004000 must be applied first'; end if;
