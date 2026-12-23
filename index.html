@@ -712,8 +712,8 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.231';
-const TGK_ERP_BUILD_DATE = '2026-11-18';
+const TGK_ERP_VERSION = 'v23.233';
+const TGK_ERP_BUILD_DATE = '2026-12-23';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
 // functions can refuse anonymous callers (EDGE_AUTH_MODE=enforce). Done once here instead of at ~20 call sites:
@@ -8183,8 +8183,19 @@ async function markPacked(saleId,pn,qty,opts){
   const asm=findAsm(pn);
   const prt=asm?null:partByPn(pn);
   if(!asm&&!prt){toast('SKU '+pn+' not found in assemblies or parts');return;}
-  const oh=asm?(asm.total_on_hand||0):(prt.total_unpckgd||0);
-  const _saleRow=S.sales.find(s=>s.id===saleId),_al=_saleRow?allocLine(_saleRow):null;
+  let oh=asm?(asm.total_on_hand||0):(prt.total_unpckgd||0);
+  // [v23.233] finished units that are not on the shelf have to be built: record it, so the BOM parts come out of stock. Lines already Packed still sit in on hand.
+  let _built=false;
+  if(asm&&_bpHasRecipe(bomsEff()[asm.pn]||[])){
+    const _me=(_canonItem(pn)||{}).pn||pn;
+    const _packed=S.sales.reduce(function(t,s){return t+((s.id!==saleId&&s.fulfillment_status==='Packed'&&((_canonItem(s.pn)||{}).pn||s.pn)===_me)?(Number(s.qty)||1):0);},0);
+    const _lack=(Number(qty)||1)-Math.max(0,oh-_packed);
+    if(_lack>0&&confirm(dispSku(pn)+': '+_lack+' of '+qty+' not on the shelf.\n\nOK = record building '+_lack+' now (parts come out of stock), then mark packed\nCancel = do not record a build')){
+      if(!await packUnits(asm.pn,asm.id,false,_lack,{quietLabel:true,note:'sales order pack'}))return;
+      _built=true;oh=(asmByPn(asm.pn)||asm).total_on_hand||0;
+    }
+  }
+  const _saleRow=S.sales.find(s=>s.id===saleId),_al=_built?null:(_saleRow?allocLine(_saleRow):null);
   if(_al&&_al.state!=='untracked'){
     // [v23.197] the units are promised oldest order first: a line can be covered on the shelf and still belong to an older order
     if(_al.state!=='packed'&&!_al.full){
@@ -8193,7 +8204,7 @@ async function markPacked(saleId,pn,qty,opts){
         :_al.state==='partial'?('! Only '+_al.alloc+' of '+_al.need+' are available for this order'+(_who?' (the rest is reserved for '+_who+')':'')+'.\nPack anyway as backorder? Stock will deduct when shipped.')
         :('! Low stock: have '+oh+', need '+qty+'.\nPack anyway as backorder? Stock will deduct when shipped.')))return;
     }
-  }else if(oh<qty){
+  }else if(!_built&&oh<qty){
     if(!confirm('! Low stock: have '+oh+', need '+qty+'.\nPack anyway as backorder? Stock will deduct when shipped.'))return;
   }
   const sale=S.sales.find(s=>s.id===saleId);
@@ -32152,13 +32163,15 @@ async function hdApply(orders,mode,who,split){
   var res=await hdPush(orders,mode,split),ok=[],bad=[],relIds=[];
   res.forEach(function(r){
     if(r.result==='released'||r.result==='held'||r.result==='already'){ok.push(r);
-      S._hdRecent=S._hdRecent||{};S._hdRecent[hdBare(r.order)]=Date.now();
+      S._hdRecent=S._hdRecent||{};S._hdRecent[hdBare(r.order)]=Date.now();if(S._hdNF)delete S._hdNF[r.order];
       if(mode==='release')relIds.push(hdBare(r.order));
       if(r.result!=='already'){
         S._hdLog=S._hdLog||[];S._hdLog.unshift({at:new Date().toISOString(),order:r.order,mode:mode,who:who});S._hdLog=S._hdLog.slice(0,40);
         if(who==='auto')hdNotify('Order #'+r.order+(mode==='release'?' was taken off hold automatically: every item is in stock or buildable':' was put on hold automatically: not enough in stock or buildable'));
       }}
-    else if(r.result!=='deferred'){bad.push(r);if(who==='auto'){S._hdFail=S._hdFail||{};S._hdFail[r.order]=Date.now();}}
+    else if(r.result!=='deferred'){bad.push(r);if(who==='auto'){S._hdFail=S._hdFail||{};S._hdFail[r.order]=Date.now();
+      /* [v23.232] ShipStation imports a little after the ERP gets the order: 'notfound' is 'not there yet', so ask again every 45 s for up to an hour instead of waiting the 10-minute error cooldown */
+      S._hdNF=S._hdNF||{};if(r.result==='notfound'){if(!S._hdNF[r.order])S._hdNF[r.order]=Date.now();}}}
   });
   if(relIds.length){   // released orders are never offered for holding again (one save for the batch)
     var cfg=hdCfg(),m=Object.assign({},cfg.dec),cut=Date.now()-90*864e5;Object.keys(m).forEach(function(k){if(!m[k]||new Date(m[k].at||0).getTime()<cut)delete m[k];});
@@ -32176,7 +32189,7 @@ async function hdTick(force){
   S._hdBusy=true;
   try{
     var plan=hdPlan(),fail=S._hdFail||{},now=Date.now();
-    var cool=function(o){return !(fail[o.n]&&now-fail[o.n]<10*60000);};
+    var nf=S._hdNF||{};var cool=function(o){var w=nf[o.n]&&now-nf[o.n]<60*60000?45000:10*60000;return !(fail[o.n]&&now-fail[o.n]<w);};
     var rel=cfg.release?plan.release.filter(function(o){return !o.manual&&cool(o);}):[];
     var hld=cfg.hold?plan.hold.concat(plan.review.filter(function(o){return o.willHold;})).filter(function(o){return o.auto&&cool(o);}):[];
     var done=0;
@@ -32586,73 +32599,24 @@ function cplAddRow(){
 
 async function submitCustomPackList(){
   if(!S.customPackLines.length)return;
-  const asmMap={};S.assemblies.forEach(a=>{asmMap[a.pn]=a;if(a.new_sku&&!asmMap[a.new_sku])asmMap[a.new_sku]=a;});
-  const invalid=S.customPackLines.filter(l=>!asmMap[l.pn]);
+  const invalid=S.customPackLines.filter(l=>!asmByPn(l.pn)&&!S.assemblies.some(a=>a.new_sku===l.pn));
   if(invalid.length){toast('Unknown SKU(s): '+invalid.map(l=>l.pn).join(', '));return;}
   const totalUnits=S.customPackLines.reduce((t,l)=>t+l.qty,0);
   if(!confirm('Pack '+S.customPackLines.length+' SKU(s) ('+totalUnits+' total units)?\n\nInventory will be updated and BOM components deducted.'))return;
-  const _cpChk=await bomInstallCheck(S.customPackLines.map(function(l){return {pn:l.pn,qty:l.qty,bom:bomsEff()[l.pn]||[]};}));   // [v23.162] linked parts: confirm before the list is packed
-  if(_cpChk&&_cpChk.cancelled)return;
-  const partMap={};S.parts.forEach(p=>{partMap[p.pn]=p;if(p.new_sku&&!partMap[p.new_sku])partMap[p.new_sku]=p;});
-  const allUndo=[];let packed=0;
-  for(const line of S.customPackLines){
-    const{pn,qty}=line;
-    const asm=asmByPn(pn);if(!asm)continue;
-    const bom=bomsEff()[pn]||[];
-    const liveAsmMap={};S.assemblies.forEach(a=>{liveAsmMap[a.pn]=a;if(a.new_sku&&!liveAsmMap[a.new_sku])liveAsmMap[a.new_sku]=a;});
-    if(bom.length>0){
-      for(const item of bom){
-        const _cpAs=(typeof _findAsm2==='function'?_findAsm2(item.child_pn):null)||liveAsmMap[item.child_pn];
-        const _cpPt=(typeof _findPart==='function'?_findPart(item.child_pn):null)||partMap[item.child_pn];
-        const isSub=!!_cpAs; // table membership, not item_type
-        const src=_cpAs||_cpPt;
-        const avail=src?(isSub?(src.total_on_hand||0):(src.total_unpckgd||0)):0;
-        const need=item.qty*qty;
-        if(avail<need){toast('Stopped at '+dispSku(pn)+': not enough '+dispSku(item.child_pn)+' — need '+need+', have '+avail);if(packed>0)toast(packed+' SKU(s) already packed');pushUndoMulti('Custom Pack — partial',allUndo);updateBadge();buildLookupMaps();render();return;}
-      }
-    }
-    if(bom.length>0){
-      for(const item of bom){
-        const delta=-(item.qty*qty);
-        if(!delta||!isFinite(delta))continue; // [AUDIT] zero-qty line: nothing to move
-        const _cpDedAs=(typeof _findAsm2==='function'?_findAsm2(item.child_pn):null)||liveAsmMap[item.child_pn];
-        const _cpIsAsmDeduct=!!_cpDedAs; // table membership, not item_type
-        if(_cpIsAsmDeduct){
-          const sa=_cpDedAs;if(!sa)continue;
-          allUndo.push({action:'update',table:'assemblies',data:{...sa,total_on_hand:(sa.total_on_hand||0)+delta},prev:{...sa}});
-          const newOh=await adjustStock('assembly',sa,delta,{reason:'Custom Pack '+qty+'x'+pn+' (sub)',source:'pack',skipSync:true});
-          if(newOh===null){toast('Stock update failed at '+dispSku(item.child_pn)+' \u2014 stopped');pushUndoMulti('Custom Pack \u2014 partial',allUndo);updateBadge();buildLookupMaps();render();return;}
-          liveAsmMap[item.child_pn]={...sa,total_on_hand:newOh}; // keep running balance (mirrors partMap update for parts)
-          cascadeShopifySync(item.child_pn);
-        }else{
-          const p=(typeof _findPart==='function'?_findPart(item.child_pn):null)||partMap[item.child_pn];if(!p)continue;
-          allUndo.push({action:'update',table:'parts',data:{...p,total_unpckgd:(p.total_unpckgd||0)+delta},prev:{...p}});
-          const newQty=await adjustStock('part',p,delta,{reason:'Custom Pack '+qty+'x'+pn,source:'pack',skipSync:true});
-          if(newQty===null){toast('Stock update failed at '+dispSku(item.child_pn)+' \u2014 stopped');pushUndoMulti('Custom Pack \u2014 partial',allUndo);updateBadge();buildLookupMaps();render();return;}
-          partMap[item.child_pn]={...partMap[item.child_pn],total_unpckgd:newQty};
-          cascadeShopifySync(item.child_pn);
-        }
-      }
-    }
-    allUndo.push({action:'update',table:'assemblies',data:{...asm,total_on_hand:(asm.total_on_hand||0)+qty},prev:{...asm}});
-    const newOh=await adjustStock('assembly',asm,qty,{reason:'Custom Pack List'+((_cpChk&&_cpChk.byPn&&_cpChk.byPn[pn])?' \u2014 '+_cpChk.byPn[pn]:''),source:'pack',skipSync:true});
-    if(newOh===null){toast('Stock update failed at '+dispSku(pn)+' \u2014 stopped');pushUndoMulti('Custom Pack \u2014 partial',allUndo);updateBadge();buildLookupMaps();render();return;}
-    const newAssembled=(asm.total_assembled||0)+qty;
-    await dbq(db.from('assemblies').update({total_assembled:newAssembled,updated_at:new Date().toISOString()}).eq('id',asm.id),'pack:assembled');
-    S.assemblies=S.assemblies.map(a=>a.id===asm.id?{...a,total_assembled:newAssembled}:a);
-    await db.from('pack_log').insert({pn,qty,pack_date:new Date().toISOString(),type:'pack',notes:'Custom pack list: '+qty+'x '+pn+((_cpChk&&_cpChk.byPn&&_cpChk.byPn[pn])?' | '+_cpChk.byPn[pn]:'')});
-  try{ var _clot=await createBuildLot(pn, qty, null);
-       if(_clot)toast('\u2713 Packed '+qty+'\u00d7 '+dispSku(pn)+' \u2014 batch '+_clot.lot_code, 5000);
-  }catch(_e){}
-    syncShopifyTemplate(pn,newOh);
-    packed++;
+  // [v23.233] each line goes through the Production pack routine, lowest level first, so missing sub-assemblies are built down to raw parts
+  const lines=S.customPackLines.filter(l=>l.qty>0).slice().sort((x,y)=>bomHeight(x.pn)-bomHeight(y.pn));
+  const done=[];
+  for(const line of lines){
+    const asm=asmByPn(line.pn)||S.assemblies.find(a=>a.new_sku===line.pn);
+    if(!await packUnits(asm.pn,asm.id,false,line.qty,{quietLabel:true,note:'custom pack list'}))break;
+    done.push(line);
   }
-  pushUndoMulti('Custom Pack List ('+packed+' SKU'+(packed!==1?'s':'')+')',allUndo);
-  updateBadge();
-  var _packedLines=S.customPackLines.filter(function(l){return l.qty>0;}).map(function(l){return{pn:l.pn,qty:l.qty};});
-  toast('\u2713 Packed '+packed+' SKU'+(packed!==1?'s':'')+' from custom list');
-  S.customPackMode=false;S.customPackLines=[];buildLookupMaps();render();
-  if(_packedLines.length){_labelPromptQueue=_packedLines;_processNextLabelPrompt();}}
+  S.customPackLines=S.customPackLines.filter(l=>done.indexOf(l)===-1&&l.qty>0);
+  if(!S.customPackLines.length)S.customPackMode=false;
+  toast('\u2713 Packed '+done.length+' of '+lines.length+' SKU(s) from custom list');
+  buildLookupMaps();render();
+  if(done.length){_labelPromptQueue=done.map(l=>({pn:l.pn,qty:l.qty}));_processNextLabelPrompt();}
+}
 
 function printAssemblyBOMs(rootPn){
   const seen=new Set();
@@ -33178,7 +33142,7 @@ async function woPackRow(pn, asmId){
   if(qty<1){toast('Enter a qty >= 1');return;}
   const asm=S.assemblies.find(a=>a.id===asmId);
   if(!asm){toast('Assembly not found');return;}
-  await packUnits(pn, asmId, false, qty);
+  if(!await packUnits(pn, asmId, false, qty))return;   // [v23.233] cancelled or failed: the row stays
   if(S.workOrderBuilds[pn]){
     delete S.workOrderBuilds[pn];
     if(Object.keys(S.workOrderBuilds).length===0){
@@ -33193,11 +33157,14 @@ async function woPackAll(){
   const builds=Object.entries(S.workOrderBuilds||{}).map(([pn,qty])=>({pn,qty:parseInt(qty)||1}));
   if(!builds.length){toast('No assemblies in work order');return;}
   if(!confirm('Pack all '+builds.length+' assemblies?\n\n'+builds.map(b=>dispSku(b.pn)+' × '+b.qty).join('\n')))return;
+  builds.sort(function(x,y){return bomHeight(x.pn)-bomHeight(y.pn);});   // [v23.233] subs first
+  let left=builds.length;
   for(const{pn,qty}of builds){
     const asm=asmByPn(pn);
-    if(asm)await packUnits(pn,asm.id,false,qty);
+    if(!asm||!await packUnits(pn,asm.id,false,qty))break;
+    delete S.workOrderBuilds[pn];left--;
   }
-  S.workOrderBuilds={};
+  if(left){await refreshSales();render();toast('Stopped: '+left+' build'+(left===1?'':'s')+' still on the work order',6000);return;}
   S.workOrderMode=false;
   await refreshSales();
   render();
@@ -33852,7 +33819,61 @@ function setPackAs(email){
 }
 window.setPackAs=setPackAs;
 
-async function packUnits(pn, asmId, isUnpack, _qtyOverride) {
+/* [v23.233] FULL-DEPTH BUILD PLAN. A pack uses sub-assembly stock first; whatever is missing is built from that sub-assembly's own BOM,
+   level by level, down to raw parts. One shared stock pool, so two branches can never claim the same unit. Nothing here writes anything. */
+function _bpBom(rec,childPn){var B=bomsEff();return B[rec.pn]||(rec.new_sku&&B[rec.new_sku])||B[childPn]||[];}
+function _bpIsPkg(item,isSub,pt){return item.item_type==='supply'||(!isSub&&isNonRawSupplyItem(item.item_type,(pt&&pt.category),(pt&&pt.description),item.child_pn));}
+function _bpFind(childPn){
+  var a=(typeof _findAsm2==='function'?_findAsm2(childPn):null)||S.assemblies.find(function(x){return x.pn===childPn||(x.new_sku&&x.new_sku===childPn);});
+  if(a)return {sub:true,rec:a};
+  var p=(typeof _findPart==='function'?_findPart(childPn):null)||S.parts.find(function(x){return x.pn===childPn||(x.new_sku&&x.new_sku===childPn);});
+  return {sub:false,rec:p||null};
+}
+function _bpHasRecipe(bom){return bom.some(function(i){var f=_bpFind(i.child_pn);return !_bpIsPkg(i,f.sub,f.sub?null:f.rec);});}
+function planBuild(pn,qty){
+  var top=asmByPn(pn),pool={},moves=[],builds=[],byBuild={},short=[],byShort={},zero=[],path={};
+  function take(kind,rec,need){
+    var k=kind+rec.id;
+    if(pool[k]===undefined)pool[k]=Math.max(0,Number(kind==='a'?rec.total_on_hand:rec.total_unpckgd)||0);
+    var t=Math.min(pool[k],need);pool[k]-=t;return t;
+  }
+  function addShort(key,cpn,lack,isSub,isPkg){
+    var s=byShort[key];if(!s){s=byShort[key]={pn:cpn,short:0,isSub:isSub,isPkg:isPkg};short.push(s);}
+    s.short+=lack;
+  }
+  function walk(bom,count,forPn,depth){
+    bom.forEach(function(item){
+      var need=(Number(item.qty)||0)*count;
+      if(!need||!isFinite(need)){zero.push(item.child_pn);return;}
+      var f=_bpFind(item.child_pn),rec=f.rec;
+      var isPkg=_bpIsPkg(item,f.sub,f.sub?null:rec);
+      if(!rec){addShort('x'+item.child_pn,item.child_pn,need,false,isPkg);return;}
+      var lack=need-take(f.sub?'a':'p',rec,need);
+      if(lack>0){
+        var sub=f.sub?_bpBom(rec,item.child_pn):null;
+        if(f.sub&&!path[rec.id]&&depth<20&&_bpHasRecipe(sub)){
+          path[rec.id]=1;walk(sub,lack,rec.pn,depth+1);delete path[rec.id];
+          moves.push({kind:'assembly',rec:rec,delta:lack,child:rec.pn,built:true,forPn:forPn});
+          var b=byBuild[rec.id];if(!b){b=byBuild[rec.id]={rec:rec,pn:rec.pn,qty:0,bom:sub,forPn:forPn};builds.push(b);}
+          b.qty+=lack;
+        } else addShort((f.sub?'a':'p')+rec.id,item.child_pn,lack,f.sub,isPkg);
+      }
+      moves.push({kind:f.sub?'assembly':'part',rec:rec,delta:-need,child:item.child_pn,forPn:forPn,forQty:count});
+    });
+  }
+  if(top){path[top.id]=1;walk(bomsEff()[pn]||[],qty,pn,0);}
+  return {moves:moves,builds:builds,short:short,zero:zero};
+}
+window.planBuild=planBuild;
+/* how many levels of sub-assemblies sit under an item: lists are packed lowest first, so a sub on the list is built before the item that uses it */
+function bomHeight(pn,seen){
+  seen=seen||{};if(seen[pn])return 0;seen[pn]=1;
+  var h=0;(bomsEff()[pn]||[]).forEach(function(i){var f=_bpFind(i.child_pn);if(f.sub)h=Math.max(h,1+bomHeight(f.rec.pn,seen));});
+  delete seen[pn];return h;
+}
+
+async function packUnits(pn, asmId, isUnpack, _qtyOverride, opts) {
+  opts=opts||{};   // [v23.233] quietLabel, note. Returns true only when stock was recorded.
   if(S._packInFlight){toast('A pack/unpack is already in progress \u2014 please wait');return;} // idempotency: block double-taps that would double-apply inventory
   const inpId = isUnpack ? 'unpack-qty-'+asmId : 'pack-qty-'+asmId;
   const inp = document.getElementById(inpId);
@@ -33876,99 +33897,23 @@ async function packUnits(pn, asmId, isUnpack, _qtyOverride) {
     }
   }
 
-  const skippedLines=[]; // components excluded from this pack because they're missing and the user chose to skip them
-
-  if(!isUnpack && bom.length>0) {
-    const shortItems=[];
-    for(const item of bom){
-      // Resolve exactly as buildability does (case/whitespace/new_sku-tolerant) and by TABLE MEMBERSHIP,
-      // not the item_type label -- a mistyped/legacy child_pn or wrong item_type otherwise flags a false shortage.
-      const _as=(typeof _findAsm2==='function'?_findAsm2(item.child_pn):null)||asmMap[item.child_pn];
-      const _pt=(typeof _findPart==='function'?_findPart(item.child_pn):null)||partMap[item.child_pn];
-      const isSub=!!_as;
-      const src=_as||_pt;
-      const avail=src?(isSub?(src.total_on_hand||0):(src.total_unpckgd||0)):0;
-      const need=item.qty*qty;
-      const isPkg=(item.item_type==='supply')||(!isSub&&isNonRawSupplyItem(item.item_type,(_pt&&_pt.category),(_pt&&_pt.description),item.child_pn)); // (v23.90) the shared packaging rule: a box in category Boxes is packaging here too, not "a real part is missing"
-      if(avail<need)shortItems.push({pn:item.child_pn,need,avail,isSub,isPkg});
+  const skippedLines=[]; // components that are short: still deducted, the shortfall shows as backorder
+  const plan=(!isUnpack)?planBuild(pn,qty):null;
+  const _sku=function(x){return (typeof dispSku==='function')?dispSku(x):x;};
+  if(plan){
+    const pkgShort=plan.short.filter(function(sh){return sh.isPkg;});
+    const realShort=plan.short.filter(function(sh){return !sh.isPkg;});
+    const line=function(sh){return '  '+_sku(sh.pn)+(sh.isSub?' (subassembly, no recipe)':'')+' \u2014 short '+sh.short;};
+    const buildTxt=plan.builds.map(function(b){return '  '+_sku(b.pn)+' \u2014 build '+b.qty;}).join('\n');
+    if(!S.packSkipMissing&&(plan.builds.length||plan.short.length)){
+      let msg='Pack '+qty+'\u00d7 '+_sku(pn)+'\n';
+      if(plan.builds.length)msg+='\nBuilt first, from their own parts:\n'+buildTxt+'\n';
+      if(realShort.length)msg+='\nSHORT (stock stops at 0, the rest shows as backorder):\n'+realShort.map(line).join('\n')+'\n';
+      if(pkgShort.length)msg+='\nShort on packaging:\n'+pkgShort.map(line).join('\n')+'\n';
+      msg+='\nOK = '+(plan.short.length?'pack anyway':'build and pack')+'\nCancel = nothing changes';
+      if(!confirm(msg))return false;
     }
-    if(shortItems.length){
-      // Work out which shortages are subassemblies we could simply build now. Offering that is
-      // the difference between a dead end and one extra click.
-      const buildableSubs=[];
-      shortItems.forEach(function(sh){
-        if(!sh.isSub)return;
-        var can=0;
-        try{ var bb=buildabilityForBackorder(sh.pn)||{}; can=(bb.maxBuild===Infinity)?1e9:(bb.maxBuild||0); }catch(e){}
-        var deficit=sh.need-sh.avail;
-        if(can>=deficit)buildableSubs.push({pn:sh.pn,deficit:deficit,can:can});
-      });
-
-      if(buildableSubs.length && !S.packSkipMissing && !S._packCascaded){
-        const list=buildableSubs.map(function(b){return '  '+((typeof dispSku==='function')?dispSku(b.pn):b.pn)+' \u2014 build '+b.deficit;}).join('\n');
-        const others=shortItems.filter(function(sh){return !buildableSubs.some(function(b){return b.pn===sh.pn;});});
-        const otherTxt=others.length?('\n\nStill short (cannot be built now):\n'
-          +others.map(function(s){return '  '+((typeof dispSku==='function')?dispSku(s.pn):s.pn)+' \u2014 need '+s.need+', have '+s.avail;}).join('\n')):'';
-        if(confirm('This build needs subassemblies you do not have, but they CAN be built from parts on the shelf:\n\n'
-            +list+otherTxt
-            +'\n\nOK = build the subassemblies now, then pack this'
-            +'\nCancel = stop, and decide manually')){
-          S._packInFlight=false;   // release the guard so the nested packs can run
-          S._packCascaded=true;    // one level only - a sub that will not build must not re-prompt
-          for(const b of buildableSubs){
-            try{ await packUnits(b.pn, null, false, b.deficit); }
-            catch(e){ console.warn('[pack] sub build failed for '+b.pn, e); }
-          }
-          toast('Built '+buildableSubs.length+' subassembl'+(buildableSubs.length!==1?'ies':'y')+' \u2014 now packing '+((typeof dispSku==='function')?dispSku(pn):pn), 5000);
-          // Re-run the parent pack against refreshed stock rather than continuing with the
-          // figures read before the subassemblies existed.
-          try{ return await packUnits(pn, asmId, false, qty); }
-          finally{ S._packCascaded=false; }
-        }
-        return;
-      }
-
-      if(!S.packSkipMissing){
-        const pkgShort=shortItems.filter(function(sh){return sh.isPkg;});
-        const realShort=shortItems.filter(function(sh){return !sh.isPkg;});
-
-        // Packaging/supply (boxes, bags, tape) has no functional effect on the unit - short a
-        // box is routine, not a build problem. Only bother the packer for these when nothing
-        // else is short, with a quick prompt rather than a warning about overstated stock.
-        if(pkgShort.length && !realShort.length){
-          const list=pkgShort.map(function(sh){return '  '+((typeof dispSku==='function')?dispSku(sh.pn):sh.pn)+' \u2014 short '+(sh.need-sh.avail);}).join('\n');
-          if(!confirm('Out of packaging for '+qty+'\u00d7 '+((typeof dispSku==='function')?dispSku(pn):pn)+':\n\n'+list
-              +'\n\nOK = pack anyway (shortfall goes to backorder)\nCancel = don\'t pack'))return;
-          shortItems.forEach(function(s){skippedLines.push(s.pn);});
-        } else {
-          // A real part or subassembly is missing - name what a blocked subassembly is itself
-          // short of, since "out of stock" alone sends someone to the wrong screen.
-          const detail=realShort.map(function(sh){
-            var base='  '+((typeof dispSku==='function')?dispSku(sh.pn):sh.pn)+(sh.isSub?' (subassembly)':'')
-              +' \u2014 need '+sh.need+', have '+sh.avail+' (short '+(sh.need-sh.avail)+')';
-            if(sh.isSub){
-              try{
-                var bb=buildabilityForBackorder(sh.pn)||{};
-                var can=(bb.maxBuild===Infinity)?1e9:(bb.maxBuild||0);
-                base+='\n      can build '+(can>=1e9?'unlimited':can)+' from parts on hand';
-              }catch(e){}
-            }
-            return base;
-          }).join('\n');
-          const pkgNote=pkgShort.length?('\n\nAlso short on packaging (not a build blocker):\n'
-            +pkgShort.map(function(sh){return '  '+((typeof dispSku==='function')?dispSku(sh.pn):sh.pn);}).join('\n')):'';
-          const msg='Missing component'+(realShort.length!==1?'s':'')+' for '+qty+'\u00d7 '+((typeof dispSku==='function')?dispSku(pn):pn)+':\n\n'
-            +detail+pkgNote
-            +'\n\nOK = pack anyway (shortfall goes to backorder)'
-            +'\n     they ARE still deducted: stock stops at 0 and the shortfall shows as backorder'
-            +'\nCancel = don\'t pack';
-          if(!confirm(msg))return;
-          shortItems.forEach(function(s){skippedLines.push(s.pn);});
-        }
-      } else {
-        shortItems.forEach(function(s){skippedLines.push(s.pn);});
-      }
-    }
+    plan.short.forEach(function(s){skippedLines.push(s.pn);});
   }
   const effectiveBom=bom; // [v23.33] short components are still deducted (stock floors at 0, the shortfall shows as backorder) - they used to be left out and overstated
 
@@ -33988,8 +33933,8 @@ async function packUnits(pn, asmId, isUnpack, _qtyOverride) {
   // [v23.162] Linked parts (an O-ring that goes on a fitting): the person building confirms each one is installed before anything is recorded.
   let _instChk=null;
   if(!isUnpack){
-    _instChk=await bomInstallCheck([{pn:pn,qty:qty,bom:effectiveBom}]);
-    if(_instChk&&_instChk.cancelled)return;
+    _instChk=await bomInstallCheck(plan.builds.map(function(b){return {pn:b.pn,qty:b.qty,bom:b.bom};}).concat([{pn:pn,qty:qty,bom:effectiveBom}]));
+    if(_instChk&&_instChk.cancelled)return false;
   }
   const _applied=[],_landing=[],_zeroLines=[];
   const _noteLanding=function(cpn,dlt,r){
@@ -34003,53 +33948,70 @@ async function packUnits(pn, asmId, isUnpack, _qtyOverride) {
   // if anything fails nothing moves - never a half-packed kit. Without erp_apply installed the moves run one
   // at a time as before.
   const _plan=[];
-  for(const item of effectiveBom){
-    const delta = isUnpack ? item.qty*qty : -(item.qty*qty);
-    if(!delta||!isFinite(delta)){_zeroLines.push(item.child_pn);continue;} // qty 0/blank line: nothing to move
-    const _asL=(typeof _findAsm2==='function'?_findAsm2(item.child_pn):null)||asmMap[item.child_pn];
-    if(_asL){_plan.push({kind:'assembly',rec:_asL,delta:delta,child:item.child_pn,label:' (subassembly)'});continue;}
-    const p=(typeof _findPart==='function'?_findPart(item.child_pn):null)||partMap[item.child_pn];
-    if(!p) continue;
-    _plan.push({kind:'part',rec:p,delta:delta,child:item.child_pn,label:''});
-  }
   const delta2 = isUnpack ? -qty : qty;
   const _pWhy=(isUnpack?'Unpack':'Pack')+' '+qty+'\u00d7'+pn,_pSrc=isUnpack?'unpack':'pack';
   const _pWhyAsm=_pWhy+(_instChk&&_instChk.note?' \u2014 '+_instChk.note:'');   // the finished units' stock movement carries the install check
+  if(isUnpack){
+    for(const item of effectiveBom){
+      const delta=item.qty*qty;
+      if(!delta||!isFinite(delta)){_zeroLines.push(item.child_pn);continue;}
+      const fnd=_bpFind(item.child_pn);
+      if(!fnd.rec)continue;
+      _plan.push({kind:fnd.sub?'assembly':'part',rec:fnd.rec,delta:delta,child:item.child_pn,reason:_pWhy+(fnd.sub?' (subassembly)':'')});
+    }
+  } else {
+    plan.zero.forEach(function(z){_zeroLines.push(z);});
+    plan.moves.forEach(function(m){
+      var why;
+      if(m.built)why='Pack '+m.delta+'\u00d7'+m.child+' (built for '+pn+')';
+      else if(m.forPn!==pn)why='Pack '+m.forQty+'\u00d7'+m.forPn+' (for '+pn+')'+(m.kind==='assembly'?' (subassembly)':'');
+      else why=_pWhy+(m.kind==='assembly'?' (subassembly)':'');
+      _plan.push({kind:m.kind,rec:m.rec,delta:m.delta,child:m.child,reason:why});
+    });
+  }
   let newOh=null;
   let _pAp=null;
+  // net change per item, for undo
+  const _net={},_netOrder=[];
+  _plan.forEach(function(m){var k=m.kind+m.rec.id;if(!_net[k]){_net[k]={kind:m.kind,rec:m.rec,delta:0};_netOrder.push(k);}_net[k].delta+=m.delta;});
+  const _pushNet=function(){
+    _netOrder.forEach(function(k){var n=_net[k];if(!n.delta)return;var fl=n.kind==='assembly'?'total_on_hand':'total_unpckgd';var d=Object.assign({},n.rec);d[fl]=(n.rec[fl]||0)+n.delta;undoOps.push({action:'update',table:n.kind==='assembly'?'assemblies':'parts',data:d,prev:Object.assign({},n.rec)});});
+    undoOps.push({action:'update',table:'assemblies',data:{...asm,total_on_hand:(asm.total_on_hand||0)+delta2},prev:{...asm}});
+  };
   try{
-    _pAp=await erpApply({moves:_plan.map(function(m){return {kind:m.kind,id:m.rec.id,delta:m.delta,reason:_pWhy+m.label};}).concat([{kind:'assembly',id:asm.id,delta:delta2,reason:_pWhyAsm}]),source:_pSrc,skipSync:true});
+    _pAp=await erpApply({moves:_plan.map(function(m){return {kind:m.kind,id:m.rec.id,delta:m.delta,reason:m.reason};}).concat([{kind:'assembly',id:asm.id,delta:delta2,reason:_pWhyAsm}]),source:_pSrc,skipSync:true});
   }catch(_pe){throw new Error('nothing was changed - '+_pe.message);}
   if(_pAp&&_pAp.ok){
     _plan.forEach(function(m,i){
       const r=_pAp.moves[i];
-      if(m.kind==='assembly'){undoOps.push({action:'update',table:'assemblies',data:{...m.rec,total_on_hand:(m.rec.total_on_hand||0)+m.delta},prev:{...m.rec}});asmMap[m.child]={...m.rec,total_on_hand:Number(r.new)};}
-      else{undoOps.push({action:'update',table:'parts',data:{...m.rec,total_unpckgd:(m.rec.total_unpckgd||0)+m.delta},prev:{...m.rec}});partMap[m.child]={...m.rec,total_unpckgd:Number(r.new)};}
       _noteLanding(m.child,m.delta,{delta:m.delta,prevQty:Number(r.prev),newQty:Number(r.new),backorder:Number(r.backorder)});
       cascadeShopifySync(m.child);
     });
-    undoOps.push({action:'update',table:'assemblies',data:{...asm,total_on_hand:(asm.total_on_hand||0)+delta2},prev:{...asm}});
+    _pushNet();
     newOh=Number(_pAp.moves[_pAp.moves.length-1].new);
   } else {
     for(const m of _plan){
-      const rec=(m.kind==='assembly'?(((typeof _findAsm2==='function')?_findAsm2(m.child):null)||asmMap[m.child]):(((typeof _findPart==='function')?_findPart(m.child):null)||partMap[m.child]))||m.rec;
-      if(m.kind==='assembly'){
-        undoOps.push({action:'update',table:'assemblies',data:{...rec,total_on_hand:(rec.total_on_hand||0)+m.delta},prev:{...rec}});
-        const newOhS=await adjustStock('assembly',rec,m.delta,{reason:_pWhy+m.label,source:_pSrc,skipSync:true});
-        if(newOhS===null) throw new Error('Stock update failed for '+m.child+' \u2014 pack stopped');
-        asmMap[m.child]={...rec,total_on_hand:newOhS};
-      } else {
-        undoOps.push({action:'update',table:'parts',data:{...rec,total_unpckgd:(rec.total_unpckgd||0)+m.delta},prev:{...rec}});
-        const newQty=await adjustStock('part',rec,m.delta,{reason:_pWhy,source:_pSrc,skipSync:true});
-        if(newQty===null) throw new Error('Stock update failed for '+m.child+' \u2014 pack stopped');
-        partMap[m.child]={...rec,total_unpckgd:newQty};
-      }
+      const rec=(m.kind==='assembly'?S.assemblies:S.parts).find(function(x){return x.id===m.rec.id;})||m.rec;
+      const got=await adjustStock(m.kind,rec,m.delta,{reason:m.reason,source:_pSrc,skipSync:true});
+      if(got===null) throw new Error('Stock update failed for '+m.child+' \u2014 pack stopped');
       _noteLanding(m.child,m.delta,adjustStock.lastResult);
       cascadeShopifySync(m.child);
     }
-    undoOps.push({action:'update',table:'assemblies',data:{...asm,total_on_hand:(asm.total_on_hand||0)+delta2},prev:{...asm}});
-    newOh=await adjustStock('assembly',asm,delta2,{reason:_pWhyAsm,source:_pSrc,skipSync:true});
+    newOh=await adjustStock('assembly',S.assemblies.find(function(x){return x.id===asm.id;})||asm,delta2,{reason:_pWhyAsm,source:_pSrc,skipSync:true});
     if(newOh===null) throw new Error('Stock update failed for '+pn+' \u2014 pack stopped');
+    _pushNet();
+  }
+  // every sub-assembly built on the way gets its own assembled total, pack log line and batch
+  for(const b of (plan?plan.builds:[])){
+    try{
+      const cur=S.assemblies.find(function(x){return x.id===b.rec.id;})||b.rec;
+      const tot=(cur.total_assembled||0)+b.qty;
+      await dbq(db.from('assemblies').update({total_assembled:tot,updated_at:new Date().toISOString()}).eq('id',cur.id),'pack:assembled');
+      S.assemblies=S.assemblies.map(function(x){return x.id===cur.id?Object.assign({},x,{total_assembled:tot}):x;});
+      await db.from('pack_log').insert({packed_by:packedByUser(),pn:b.pn,qty:b.qty,pack_date:new Date().toISOString(),type:'pack',notes:b.qty+'x packed \u2014 built for '+qty+'x '+pn});
+      await createBuildLot(b.pn,b.qty,null);
+      syncShopifyTemplate(b.pn,(S.assemblies.find(function(x){return x.id===cur.id;})||cur).total_on_hand);
+    }catch(_se){console.warn('[pack] sub-assembly log failed for '+b.pn,_se);toast('Stock recorded, but the log for '+_sku(b.pn)+' failed \u2014 see console',6000);}
   }
   if(!isUnpack){
     const newAssembled=(asm.total_assembled||0)+qty;
@@ -34061,7 +34023,7 @@ async function packUnits(pn, asmId, isUnpack, _qtyOverride) {
   // aborted the rest of the function - stock moved, no batch was created, and nothing said why.
   // Logging is useful; it is not worth losing traceability over.
   try{
-  await db.from('pack_log').insert({packed_by:packedByUser(),pn,qty:isUnpack?-qty:qty,pack_date:new Date().toISOString(),type:isUnpack?'unpack':'pack',notes:qty+'x '+(isUnpack?'unpacked':'packed')+(skippedLines.length?' — SHORT (deducted, shortfall to backorder): '+skippedLines.join(', '):'')+(_instChk&&_instChk.note?' | '+_instChk.note:'')});
+  await db.from('pack_log').insert({packed_by:packedByUser(),pn,qty:isUnpack?-qty:qty,pack_date:new Date().toISOString(),type:isUnpack?'unpack':'pack',notes:qty+'x '+(isUnpack?'unpacked':'packed')+(opts.note?' ('+opts.note+')':'')+(skippedLines.length?' — SHORT (deducted, shortfall to backorder): '+skippedLines.join(', '):'')+(_instChk&&_instChk.note?' | '+_instChk.note:'')});
   }catch(_plErr){
     console.warn('[pack] pack_log insert failed (continuing):',_plErr);
     toast('Pack recorded, but the pack log entry failed \u2014 see console', 6000);
@@ -34087,10 +34049,12 @@ async function packUnits(pn, asmId, isUnpack, _qtyOverride) {
   toast((isUnpack?'Unpacked':'Packed')+' '+qty+'\u00d7 '+_skuNow
     +(skippedLines.length?' \u2014 short on '+skippedLines.length+' component'+(skippedLines.length!==1?'s':'')+': '+skippedLines.join(', '):'')
     +_batchTxt+_landTxt+_missTxt+_zeroTxt, (_landTxt||_missTxt)?12000:((skippedLines.length||!isUnpack||_zeroTxt)?7000:3000));
-  if(!isUnpack){var _lf=(S.labelFiles&&S.labelFiles[pn])||[];if(_lf.length)showLabelPrintPrompt(pn,qty,_lf);else checkAndPromptLabel(pn,qty);}
+  if(!isUnpack&&!opts.quietLabel){var _lf=(S.labelFiles&&S.labelFiles[pn])||[];if(_lf.length)showLabelPrintPrompt(pn,qty,_lf);else checkAndPromptLabel(pn,qty);}
+  return true;
   } catch(e) {
     console.error('[TGK] packUnits error:',e);
     toast('Error during '+(isUnpack?'unpack':'pack')+': '+(e.message||String(e))+(_applied.length?' | ALREADY applied before the failure: '+_applied.join(', ')+' - check Activity Log and correct by hand':''),_applied.length?15000:6000);
+    return false;
   } finally {
     S._packInFlight=false;
     buildLookupMaps();
