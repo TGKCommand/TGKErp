@@ -712,7 +712,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.247';
+const TGK_ERP_VERSION = 'v23.248';
 const TGK_ERP_BUILD_DATE = '2026-12-28';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -2111,6 +2111,7 @@ function setupRealtime(){
       rtRender(['assemblies','dashboard','inventory','planning','purchases','packqueue','lookup','cyclecounts','pobuilder','boms','pricelist','production']);
     })
     .on('postgres_changes',{event:'*',schema:'public',table:'dealer_order_requests'},p=>{_rtSeen('dealer_order_requests');try{if(typeof dsLiveChange==='function')dsLiveChange(p);}catch(e){console.warn('[TGK] dealer orders live update failed:',e);}})
+  .on('postgres_changes',{event:'*',schema:'public',table:'settings'},p=>{var r=p.new;if(r&&/^hold_desk_/.test(r.key||'')){S.settings=S.settings||{};S.settings[r.key]=r.value;rtRender(['sales']);}})
   .on('postgres_changes',{event:'*',schema:'public',table:'sales'},p=>{_rtSeen('sales');
    try{if(typeof dsLiveSale==='function')dsLiveSale(p);}catch(_e){}   // [v23.58] a dealer's open portal learns of the shipment or status change
       if(p.eventType==='INSERT'){
@@ -32324,7 +32325,20 @@ function hdDomestic(l){
 }
 function hdCfg(){var s=S.settings||{};return{release:s.hold_desk_release===true,hold:s.hold_desk_hold===true,since:s.hold_desk_hold_since||null,manual:(s.hold_desk_manual&&typeof s.hold_desk_manual==='object')?s.hold_desk_manual:{},dec:(s.hold_desk_decisions&&typeof s.hold_desk_decisions==='object')?s.hold_desk_decisions:{}};}
 function hdSet(key,val){S.settings=S.settings||{};S.settings[key]=val;try{db.from('settings').upsert({key:key,value:val},{onConflict:'key'}).then(function(r){if(r&&r.error)console.warn('[hold desk] setting not saved:',r.error.message);});}catch(e){}}
-function hdRemember(map,n,val){var cfg=hdCfg(),m=Object.assign({},map==='manual'?cfg.manual:cfg.dec),cut=Date.now()-90*864e5;Object.keys(m).forEach(function(k){if(!m[k]||new Date(m[k].at||0).getTime()<cut)delete m[k];});m[n]=val;hdSet(map==='manual'?'hold_desk_manual':'hold_desk_decisions',m);}
+// [v23.248] saved choices live in one shared map: change single entries in the database (hd_save), never write a tab's whole copy back
+async function hdSave(map,put,del,mode){
+  var key=map==='manual'?'hold_desk_manual':'hold_desk_decisions';
+  try{var r=await db.rpc('hd_save',{p_map:key,p_put:put||{},p_del:del||[],p_mode:mode||'set'});
+    if(r.error||!r.data)throw new Error(r.error?r.error.message:'no answer');
+    S.settings=S.settings||{};S.settings[key]=r.data.value;return r.data;
+  }catch(e){console.warn('[hold desk] choice not saved:',e&&e.message);return null;}
+}
+// [v23.248] the latest switches and choices, so a tab left open does not act on an old copy
+async function hdFresh(){
+  try{var r=await db.from('settings').select('key,value').in('key',['hold_desk_release','hold_desk_hold','hold_desk_hold_since','hold_desk_manual','hold_desk_decisions','alloc_holds_reserve']);
+    if(r.error||!r.data)return false;S.settings=S.settings||{};r.data.forEach(function(x){S.settings[x.key]=x.value;});return true;
+  }catch(e){return false;}
+}
 function hdOldest(a,b){return String(a.date).localeCompare(String(b.date))||String(a.created).localeCompare(String(b.created))||String(a.n).localeCompare(String(b.n),undefined,{numeric:true});}   // the ERP does not record when a hold began, so the order's own date stands in: the oldest order has waited longest
 function hdPlan(){
   var A=stockAlloc(true),cfg=hdCfg(),holdsReserve=!!(S.settings&&S.settings.alloc_holds_reserve);
@@ -32379,22 +32393,26 @@ function hdPlan(){
     if(o.all&&!holdsReserve){Object.keys(used.free).forEach(function(k){led.free[k]=Math.max(0,(ledFree(k)||0)-used.free[k]);});Object.keys(used.cap).forEach(function(k){led.cap[k]=Math.max(0,ledCap(k)-used.cap[k]);});}
   });
   openO.forEach(function(o){var res=o.lines.map(function(l){var e=engineLine(l);return{pn:l.pn,qty:l.qty||1,ok:e.ok,how:e.how};});o.res=res;o.okN=res.filter(function(x){return x.ok;}).length;o.total=res.length;o.all=o.okN===o.total;});
-  var plan={release:[],hold:[],review:[],ok:0,cfg:cfg};
+  var plan={release:[],hold:[],review:[],back:[],waiting:[],ok:0,cfg:cfg};
   heldO.forEach(function(o){
     var man=cfg.manual[o.n],dc=cfg.dec[o.n];
     if(o.all){o.why=o.res.some(function(x){return x.how==='build'||x.how==='stock+build';})?'in stock or buildable':'in stock';o.manual=!!man;plan.release.push(o);return;}
-    if(o.okN>0&&o.domestic&&!(dc&&(dc.action==='wait'||dc.action==='split'))&&!man){o.why=o.okN+' of '+o.total+' available';plan.review.push(o);}
+    if(o.okN>0&&o.domestic&&!(dc&&(dc.action==='wait'||dc.action==='split'))&&!man){o.why=o.okN+' of '+o.total+' available';plan.review.push(o);return;}
+    // [v23.248] every other held order stays visible: released once and held again, or waiting on stock
+    o.why=o.okN+' of '+o.total+' available';
+    if(dc&&(dc.action==='split'||dc.action==='released')&&!man){plan.back.push(o);return;}
+    o.why=(man?'held by hand, ':(dc&&dc.action==='wait')?'waiting for everything, ':'')+o.why;plan.waiting.push(o);
   });
   openO.forEach(function(o){
     var dc=cfg.dec[o.n];
     if(o.all){plan.ok++;return;}
     if(dc&&(dc.action==='split'||dc.action==='released'))return;   // somebody chose to ship it (or it was just released): leave it alone
-    var auto=!!cfg.since&&String(o.created)>=cfg.since;
+    var auto=!!cfg.since&&String(o.created)>=cfg.since&&!dc;   // [v23.248] auto-hold acts once per order
     if(o.okN===0){o.why='nothing available yet';o.auto=auto;plan.hold.push(o);return;}
     if(o.domestic){o.why=o.okN+' of '+o.total+' available: split-ship?';o.auto=auto;o.willHold=true;plan.review.push(o);return;}
     o.why='international: held until every part is available ('+o.okN+' of '+o.total+' now)';o.auto=auto;plan.hold.push(o);
   });
-  plan.release.sort(hdOldest);plan.review.sort(hdOldest);plan.hold.sort(hdOldest);   // every list, and so Release all and the automatic release, goes oldest first
+  plan.back.sort(hdOldest);plan.waiting.sort(hdOldest);plan.release.sort(hdOldest);plan.review.sort(hdOldest);plan.hold.sort(hdOldest);   // every list, and so Release all and the automatic release, goes oldest first
   return plan;
 }
 window.hdPlan=hdPlan;
@@ -32422,11 +32440,21 @@ async function hdNotify(snippet){
 }
 // applies a list of orders (release or hold), reports, and refreshes. who: 'auto' or a person's click
 async function hdApply(orders,mode,who,split){
-  var res=await hdPush(orders,mode,split),ok=[],bad=[],relIds=[];
+  var at=new Date().toISOString(),mine={},prev=Object.assign({},hdCfg().dec),claimed=[];
+  if(mode==='release'){
+    orders.forEach(function(n){var k=hdBare(n);mine[k]={action:split?'split':'released',at:at,by:who};});
+    if(!(await hdSave('dec',mine)))return{ok:[],bad:orders.map(function(n){return{order:n,result:'error',why:'your choice could not be saved, so nothing was changed'};})};
+  }else if(who==='auto'){
+    orders.forEach(function(n){mine[hdBare(n)]={action:'autoheld',at:at,by:'auto'};});
+    var c=await hdSave('dec',mine,[],'claim');if(!c)return{ok:[],bad:[]};
+    claimed=c.claimed||[];orders=orders.filter(function(n){return claimed.indexOf(hdBare(n))>=0;});
+    if(!orders.length)return{ok:[],bad:[]};
+  }
+  var res=[],ok=[],bad=[];
+  try{res=await hdPush(orders,mode,split);}catch(e){res=orders.map(function(n){return{order:n,result:'error',why:(e&&e.message)||'no connection'};});}
   res.forEach(function(r){
     if(r.result==='released'||r.result==='held'||r.result==='already'){ok.push(r);
       S._hdRecent=S._hdRecent||{};S._hdRecent[hdBare(r.order)]=Date.now();if(S._hdNF)delete S._hdNF[r.order];
-      if(mode==='release')relIds.push(hdBare(r.order));
       if(r.result!=='already'){
         S._hdLog=S._hdLog||[];S._hdLog.unshift({at:new Date().toISOString(),order:r.order,mode:mode,who:who});S._hdLog=S._hdLog.slice(0,40);
         if(who==='auto')hdNotify('Order #'+r.order+(mode==='release'?' was taken off hold automatically: every item is in stock or buildable':' was put on hold automatically: not enough in stock or buildable'));
@@ -32435,11 +32463,16 @@ async function hdApply(orders,mode,who,split){
       /* [v23.232] ShipStation imports a little after the ERP gets the order: 'notfound' is 'not there yet', so ask again every 45 s for up to an hour instead of waiting the 10-minute error cooldown */
       S._hdNF=S._hdNF||{};if(r.result==='notfound'){if(!S._hdNF[r.order])S._hdNF[r.order]=Date.now();}}}
   });
-  if(relIds.length){   // released orders are never offered for holding again (one save for the batch)
-    var cfg=hdCfg(),m=Object.assign({},cfg.dec),cut=Date.now()-90*864e5;Object.keys(m).forEach(function(k){if(!m[k]||new Date(m[k].at||0).getTime()<cut)delete m[k];});
-    relIds.forEach(function(n){if(!(m[n]&&m[n].action==='split'))m[n]={action:'released',at:new Date().toISOString(),by:who};});
-    hdSet('hold_desk_decisions',m);
+  // take back the choice for any order ShipStation did not change
+  var done={};ok.forEach(function(r){done[hdBare(r.order)]=1;});
+  var put={},del=[];Object.keys(mine).forEach(function(k){if(done[k]||(claimed.length&&claimed.indexOf(k)<0))return;if(mode==='release'&&prev[k])put[k]=prev[k];else del.push(k);});
+  if(mode==='release'&&Object.keys(put).length){await hdSave('dec',{},Object.keys(put));await hdSave('dec',put);}
+  if(del.length)await hdSave('dec',{},del);
+  if(mode==='hold'&&who!=='auto'&&ok.length){   // held on purpose: forget any earlier release
+    var keys=ok.map(function(r){return hdBare(r.order);}),man={};keys.forEach(function(k){man[k]={at:at,by:who};});
+    await hdSave('dec',{},keys);await hdSave('manual',man);
   }
+  if(mode==='release'&&who!=='auto'&&ok.length)await hdSave('manual',{},ok.map(function(r){return hdBare(r.order);}));
   try{await refreshSales();}catch(e){}
   return{ok:ok,bad:bad};
 }
@@ -32447,6 +32480,7 @@ async function hdTick(force){
   if(!S.currentUserId||S._hdBusy||!(S.sales||[]).length)return;
   if(!(S.shopify&&S.shopify.store))return;
   if(!force&&typeof document!=='undefined'&&document.visibilityState==='hidden')return;
+  S._hdBusy=true;var fresh=await hdFresh();S._hdBusy=false;if(!fresh)return;   // cannot read the saved choices: do nothing
   var cfg=hdCfg();if(!cfg.release&&!cfg.hold)return;
   S._hdBusy=true;
   try{
@@ -32477,15 +32511,13 @@ async function hdAct(n,what){
   var msg={release:'Take order #'+n+' off hold in ShipStation?',hold:'Put order #'+n+' on hold in ShipStation?',split:'Take order #'+n+' off hold so the items that are available can ship now? The ERP will list what to ship and what to hold back, and tag it "Split Ship" in ShipStation. You split the order there; the rest follows as a split shipment.',wait:'Keep order #'+n+' on hold until everything is available?'}[what];
   if(!confirm(msg))return;
   var by=(S.currentUserEmail||S.currentUserId||'staff');
-  if(what==='wait'){hdRemember('dec',n,{action:'wait',at:new Date().toISOString(),by:by});toast('Order #'+n+' stays on hold until every item is available',3500);render();return;}
+  if(what==='wait'){if(!(await hdSave('dec',(function(){var p={};p[n]={action:'wait',at:new Date().toISOString(),by:by};return p;})()))){toast('Could not save that: try again',5000);return;}toast('Order #'+n+' stays on hold until every item is available',3500);render();return;}
   var mode=(what==='hold')?'hold':'release';
   if(S._hdBusy){toast('The Hold Desk is working: try again in a moment',3000);return;}
   S._hdBusy=true;toast('Asking ShipStation…',2000);
-  var po=what==='split'?hdPlan().review.concat(hdPlan().release).filter(function(o){return o.n===n;})[0]:null;   // what ships and what is held back, worked out BEFORE the order changes
+  var po=what==='split'?hdPlan().review.concat(hdPlan().release,hdPlan().back).filter(function(o){return o.n===n;})[0]:null;   // what ships and what is held back, worked out BEFORE the order changes
   var r;try{r=await hdApply([n],mode,'manual',what==='split');}finally{S._hdBusy=false;}
   if(r.bad.length){toast('ShipStation: '+(r.bad[0].why||r.bad[0].result),7000);return;}
-  if(what==='hold')hdRemember('manual',n,{at:new Date().toISOString(),by:by});
-  else{hdRemember('dec',n,{action:what==='split'?'split':'released',at:new Date().toISOString(),by:by});var cfg=hdCfg();if(cfg.manual[n]){var m=Object.assign({},cfg.manual);delete m[n];hdSet('hold_desk_manual',m);}}
   var ex='';
   if(what==='split'&&po){
     var nm=function(x){return (dispSku(x.pn)||x.pn)+' \u00d7'+x.qty;},shipL=po.res.filter(function(x){return x.ok;}).map(nm),holdL=po.res.filter(function(x){return !x.ok;}).map(nm);
@@ -32521,8 +32553,8 @@ window.hdPanelToggle=hdPanelToggle;
 function hdDeskPanelHtml(){
   var cfg=hdCfg(),plan;
   try{plan=hdPlan();}catch(e){console.warn('[hold desk]',e);return '';}
-  var nRel=plan.release.length,nRev=plan.review.length,nHold=plan.hold.length,total=nRel+nRev+nHold;
-  if(!total&&!cfg.release&&!cfg.hold)return '';
+  var nRel=plan.release.length,nRev=plan.review.length,nHold=plan.hold.length,nBack=plan.back.length,total=nRel+nRev+nHold+nBack;
+  if(!total&&!plan.waiting.length&&!cfg.release&&!cfg.hold)return '';
   var open=!!S._hdOpen;   // minimized every time Sales Orders opens: the counts on the bar are the notification
   var LBL='font-size:var(--t-xs);font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--text3)';
   var chip=function(n,t,c){return n?'<span class="pill" style="cursor:pointer;background:'+c+'1f;color:'+c+';border:1px solid '+c+'55;font-size:var(--t-xs);font-weight:700">'+n+' '+t+'</span>':'';};
@@ -32531,18 +32563,20 @@ function hdDeskPanelHtml(){
   var row=function(o,btns){return '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:7px 0;border-top:1px solid var(--border);font-size:var(--t-sm)"><a href="#" class="pn" style="font-weight:700;min-width:62px" onclick="hdOpenOrder(\''+escHtml(String(o.lines[0].id))+'\');return false" title="Open order">#'+escHtml(o.n)+'</a><span class="t2s" style="min-width:120px">'+escHtml(o.customer||'')+'</span><span style="flex:1;min-width:220px;font-size:var(--t-xs)">'+line(o)+'</span><span class="t3xs">'+(function(){var d=Math.floor((Date.now()-new Date(String(o.date)+'T12:00:00').getTime())/864e5);return isFinite(d)&&d>=0?d+'d old &middot; ':'';})()+escHtml(o.why||'')+(o.domestic?'':' &middot; international')+'</span><span style="display:flex;gap:6px">'+btns+'</span></div>';};
   var sec=function(title,color,items,mk,all){return items.length?'<div style="margin-top:10px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:2px"><span style="'+LBL+'">'+title+'</span><span class="pill" style="background:'+color+'1f;color:'+color+';border:1px solid '+color+'55;font-size:var(--t-xs);font-weight:700">'+items.length+'</span>'+(all||'')+'</div>'+items.slice(0,25).map(mk).join('')+(items.length>25?'<div class="t3xs" style="padding-top:6px">and '+(items.length-25)+' more</div>':'')+'</div>':'';};
   var tog=function(id,on,label,tip){return '<label class="t2s" style="display:flex;align-items:center;gap:5px;cursor:pointer;font-size:var(--t-xs)" title="'+escHtml(tip)+'" onclick="event.stopPropagation()"><input type="checkbox" '+(on?'checked':'')+' onchange="hdToggle(\''+id+'\',this.checked)"> '+label+'</label>';};
-  var accent=nRel?'var(--green)':nRev?'var(--yellow)':nHold?'var(--red)':'var(--border)';
+  var accent=nRel?'var(--green)':(nRev||nBack)?'var(--yellow)':nHold?'var(--red)':'var(--border)';
   var head='<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 12px;cursor:pointer" onclick="hdPanelToggle()" title="'+(open?'Minimize':'Show the orders waiting on a decision')+'">'
     +'<span style="'+LBL+';margin-right:2px">Hold Desk</span>'
-    +(total?chip(nRel,'ready to release','#16a34a')+chip(nRev,'need review','#ca8a04')+chip(nHold,'should be held','#dc2626'):'<span class="t3xs">Nothing waiting</span>')
+    +(total?chip(nBack,'back on hold','#ea580c')+chip(nRel,'ready to release','#16a34a')+chip(nRev,'need review','#ca8a04')+chip(nHold,'should be held','#dc2626'):'<span class="t3xs">Nothing waiting</span>')
     +'<span style="flex:1"></span>'
     +(open?tog('release',cfg.release,'Auto-release','Takes an order off hold in ShipStation as soon as every item is in stock or buildable')+tog('hold',cfg.hold,'Auto-hold new orders','Holds new orders that cannot ship whole; US orders with some items available are held for your review')+'<button class="btn btn-sm" onclick="event.stopPropagation();hdTick(true).then(function(){render()})" title="Check now">&#8635;</button>':'')
     +'<span class="t3s" style="margin-left:4px">'+(open?'&#9652;':'&#9662;')+'</span></div>';
   var green='chip-green',teal='chip-teal';
   var body=open?('<div style="padding:0 12px 10px">'
+    +sec('Back on hold after being released','#ea580c',plan.back,function(o){return row(o,act(o.okN>0?'Ship available now':'Release',o.n,o.okN>0?'split':'release',green)+act('Keep on hold',o.n,'wait',teal));})
     +sec('Ready to release','#16a34a',plan.release,function(o){return row(o,(o.manual?'<span class="t3xs">held by hand</span>':'')+act('Release',o.n,'release',green));},plan.release.filter(function(o){return !o.manual;}).length>1?'<button class="btn btn-sm '+green+'" onclick="hdActAll(\'release\')">Release all</button>':'')
     +sec('Needs review: some items available (US orders can be split-shipped)','#ca8a04',plan.review,function(o){return row(o,act('Ship available now',o.n,'split',green)+act('Hold until complete',o.n,o.status==='held'?'wait':'hold',teal));})
     +sec('Should be on hold','#dc2626',plan.hold,function(o){return row(o,act('Hold',o.n,'hold','chip-red'));},plan.hold.length>1?'<button class="btn btn-sm chip-red" onclick="hdActAll(\'hold\')">Hold all</button>':'')
+    +sec('Held, waiting on stock','#64748b',plan.waiting,function(o){return row(o,act('Release',o.n,'release',teal));})
     +(total?'':'<div class="t3s" style="padding:8px 0">Nothing needs a decision right now.</div>')
     +'</div>'):'';
   return '<div id="hold-desk" style="margin-bottom:12px;background:var(--bg3);border:1px solid var(--border);border-left:3px solid '+accent+';border-radius:var(--r)">'+head+body+'</div>';
