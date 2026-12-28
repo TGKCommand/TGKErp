@@ -1,0 +1,56 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vendor status</title><style>
+body{font:15px system-ui,sans-serif;margin:0;padding:20px;background:#eef0f2;color:#1f2a30}
+main{max-width:860px;margin:auto}h1{font-size:20px;margin:0 0 4px}p{color:#5b6770;margin:0 0 16px}
+button,input{font:inherit;padding:9px 12px;border:1px solid #c5ccd1;border-radius:8px;background:#fff}
+label{margin-left:12px}.card{background:#fff;border-radius:10px;padding:14px;margin-top:12px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;border-top:1px solid #e6e9eb;padding:10px 0 0;margin-top:10px}
+.tag{border-radius:20px;padding:3px 10px;font-weight:600;background:#e8ebee}
+.In,.Accepted,.Sent{background:#fff0d9;color:#8a5200}.Shipped{background:#dcf3e6;color:#12653a}.Rejected{background:#fde1e1;color:#a11d1d}
+.sku{font-family:ui-monospace,monospace;font-size:13px;overflow-wrap:anywhere}#msg{margin:12px 0;font-weight:600}
+</style></head><body><main>
+<h1>Vendor status</h1><p>What Shopify says about open orders. Read-only.</p>
+<form id="login" hidden><input id="em" type="email" placeholder="ERP login" required> <input id="pw" type="password" placeholder="Password" required> <button>Sign in</button></form>
+<div id="tools" hidden><button id="go">Refresh</button><label><input type="checkbox" id="all"> Include our own warehouse</label></div>
+<div id="msg"></div><div id="list"></div></main>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script>
+const db = supabase.createClient('https://piamamighqiielfztgic.supabase.co','sb_publishable_JHTuiKlkCD_EHoyDtWtKsQ_gyQ6kgfJ')
+const $ = id => document.getElementById(id)
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';')
+let orders = []
+function draw(){
+  const all = $('all').checked
+  const shown = orders.map(o => ({...o, parts: o.parts.filter(p => all || p.outside)})).filter(o => o.parts.length)
+  $('list').innerHTML = shown.map(o => `<div class="card"><b>${esc(o.order)}</b>${o.parts.map(p => `<div class="row">
+    <span class="tag ${esc(p.status)}">${esc(p.vendor)} · ${esc(p.status)}</span><span class="sku">${p.skus.map(esc).join(', ')}</span>
+    <span>${p.tracking.length ? p.tracking.map(t => esc((t.company || '') + ' ' + (t.number || ''))).join(', ') : 'No tracking yet'}</span></div>`).join('')}</div>`).join('')
+    || '<div class="card">Nothing with an outside vendor right now.</div>'
+}
+async function load(){
+  $('msg').textContent = 'Checking Shopify…'; $('list').innerHTML = ''
+  const { data, error } = await db.from('sales').select('shopify_order_id').ilike('source','shopify')
+    .in('fulfillment_status',['Open','Ordered','On Hold']).is('cancelled_at',null).not('shopify_order_id','is',null)
+    .order('sale_date',{ascending:false}).limit(500)
+  if (error) return $('msg').textContent = 'Could not read orders: ' + error.message
+  const ids = [...new Set(data.map(r => r.shopify_order_id))]
+  orders = []; let allowed = true
+  for (let i = 0; i < ids.length; i += 25) {
+    const r = await db.functions.invoke('shopify-vendor-status', { body: { orderIds: ids.slice(i, i + 25) } })
+    if (r.error) { const d = await r.error.context?.json?.().catch(() => null); return $('msg').textContent = d?.error || r.error.message }
+    allowed = r.data.canSeeVendors; orders.push(...r.data.orders)
+  }
+  $('msg').textContent = allowed ? '' : 'Shopify has not given this token permission to see outside vendors yet.'
+  draw()
+}
+async function start(){
+  const { data } = await db.auth.getSession()
+  $('login').hidden = !!data.session; $('tools').hidden = !data.session
+  if (data.session) load()
+}
+$('login').onsubmit = async e => { e.preventDefault()
+  const { error } = await db.auth.signInWithPassword({ email: $('em').value, password: $('pw').value })
+  if (error) $('msg').textContent = error.message; else { $('msg').textContent = ''; start() } }
+$('go').onclick = load; $('all').onchange = draw
+start()
+</script></body></html>
