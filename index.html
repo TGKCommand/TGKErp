@@ -712,7 +712,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.258';
+const TGK_ERP_VERSION = 'v23.259';
 const TGK_ERP_BUILD_DATE = '2026-12-28';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -19443,6 +19443,10 @@ async function _applyUndoLost(po,target){
 window.undoLost=undoLost;window.submitUndoLost=submitUndoLost;
 async function updatePOStatus(id,ns){
   const prev=S.purchases.find(p=>p.id===id);
+  if((ns==='Received'||ns==='Recovered')&&prev&&prev.status!==ns){
+    await loadPOLines(id);const _open=(S.poLines[id]||[]).reduce((t,l)=>t+poLineRem(l),0);
+    if(_open>0&&!confirm(_open+' units on this PO are not checked in.\n\nMarking it '+ns+' by hand adds NO stock, and they stop counting as on order. To add stock use Receive; for units that are not coming use Close short.\n\nOK = mark it '+ns+' anyway\nCancel = stop')){render();return;}
+  }
   const _upd={status:ns,updated_at:new Date().toISOString()};
   if(ns==='Recovered'&&prev&&!prev.lost_at)_upd.lost_at=new Date().toISOString();
   if(prev&&prev.status==='Lost'&&(ns==='Draft'||ns==='On Order'||ns==='In Transit'||ns==='Partial')){
@@ -19465,13 +19469,22 @@ async function updatePOStatus(id,ns){
   toast(ns==='Lost'?'PO marked LOST - incoming qty removed. Create a new PO for the replacement.':`PO -> ${ns}`,ns==='Lost'?6000:undefined);render();
 }
 async function deletePO(id){
-  if(!confirm('Delete this PO?'))return;
   const item=S.purchases.find(p=>p.id===id);
+  const lr=await db.from('po_lines').select('*').eq('po_id',id),tr=await db.from('po_tracking').select('*').eq('po_id',id);
+  if((lr&&lr.error)||(tr&&tr.error)){toast('PO not deleted - could not read its lines',9000);return;}
+  const lines=(lr&&lr.data)||[],trk=(tr&&tr.data)||[];
+  const got=lines.filter(l=>Number(l.qty_received)>0);
+  if(got.length||(!lines.length&&item&&Number(item.qty_received)>0)){toast('This PO has stock received on it, so it cannot be deleted. Reverse the receipts first, or use Close short on what is not coming.',10000);return;}
+  if(!confirm('Delete this PO'+(lines.length?' and its '+lines.length+' line'+(lines.length===1?'':'s'):'')+'?'))return;
   const{error}=await db.from('purchases').delete().eq('id',id);
   if(error){toast('Error: '+error.message);return;}
-  if(item) pushUndo('delete','purchases',item,null,'Delete PO: '+dispSku(item.pn)+' @ '+item.vendor);
-  S.purchases=S.purchases.filter(p=>p.id!==id);
-  toast('PO deleted');render();
+  if(item){
+    pushUndoMulti('Delete PO: '+dispSku(item.pn)+' @ '+item.vendor,[].concat(
+      trk.map(t=>({action:'delete',table:'po_tracking',data:t})),lines.map(l=>({action:'delete',table:'po_lines',data:l})),[{action:'delete',table:'purchases',data:item}]));
+    logAction('Delete PO: '+item.pn+' @ '+item.vendor,'purchases',item.pn,item,{lines:lines}).catch(()=>{});
+  }
+  S.purchases=S.purchases.filter(p=>p.id!==id);delete S.poLines[id];if(S.activePO===id)S.activePO=null;S._onOrderMap=null;
+  toast('PO deleted');updateBadge();render();
 }
 async function deleteSale(id){
   if(!confirm('Delete this sale?'))return;
@@ -21140,7 +21153,7 @@ function openModal(type,data){
   else if(type==='editPOHeader'){
     title='Edit PO — '+(data.vendor||'');
     body=`<div class="form-row"><div class="form-group"><label class="form-label">Vendor</label>${buildVendorSelect('eph-vendor',data.vendor||'')}</div></div>
-    <div class="form-row cols-2">${fi('eph-arrival','Expected Arrival',data.expected_date||'','type="date"')} ${fi('eph-orderdate','Order Date',data.order_date||'','type="date"')}</div>
+    <div class="form-row cols-2">${fi('eph-arrival','Expected Arrival',data.arrival_date||'','type="date"')} ${fi('eph-orderdate','Order Date',data.order_date||'','type="date"')}</div>
     <div class="form-row cols-2">${fi('eph-freight','Freight + Duties ($)',data.freight_cost||0,'type="number" step="0.01" min="0" title="Total freight, duties, and import fees for this PO. Prorated across lines by value for landed cost."')} ${fi('eph-notes','Notes',data.notes||'')}</div>
     <div class="modal-footer"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn btn-primary" onclick="submitEditPOHeader('${data.id}')">Save PO</button></div>`;
   }
@@ -21761,8 +21774,8 @@ async function submitPO(eid){
   if(data){
     S.purchases=[data,...S.purchases];
     if(!(S.poLines[data.id]||[]).length){
-      const {data:ld}=await db.from('po_lines').insert({po_id:data.id,pn,description:desc,qty_ordered:qty,unit_cost,qty_received:0,status:'Pending'}).select().single();
-      S.poLines[data.id]=ld?[ld]:[{po_id:data.id,pn,description:desc,qty_ordered:qty,unit_cost,qty_received:0,status:'Pending'}];
+      const _made=await poInsertLines(data.id,[{po_id:data.id,pn,description:desc,qty_ordered:qty,unit_cost,qty_received:0,status:'Pending'}]);if(!_made)return;
+      S.poLines[data.id]=_made;
     }
   } else {
     S.purchases=S.purchases.map(p=>p.id===eid?{...p,...payload}:p);
@@ -24360,7 +24373,9 @@ async function _applyRowState(op,dir,desc){
 async function applyUndoOp(op,desc){
   var r;
   if(op.table==='inv_corrections')return; // audit history is append-only
-  if(op.action === 'delete') {
+  if(op.action === 'receipt'){ await poApplyReceiptOp(op,-1,desc); }
+  else if(op.action === 'kitreceipt'){ await poApplyKitOp(op,-1,desc); }
+  else if(op.action === 'delete') {
     r=await db.from(op.table).insert(op.data); if(r&&r.error)throw r.error;
   } else if(op.action === 'insert') {
     r=await db.from(op.table).delete().eq('id', op.data.id); if(r&&r.error)throw r.error;
@@ -24378,7 +24393,9 @@ async function applyUndoOp(op,desc){
 async function applyRedoOp(op,desc){
   var r;
   if(op.table==='inv_corrections')return; // the stock delta below writes its own audit row
-  if(op.action === 'delete') {
+  if(op.action === 'receipt'){ await poApplyReceiptOp(op,1,desc); }
+  else if(op.action === 'kitreceipt'){ await poApplyKitOp(op,1,desc); }
+  else if(op.action === 'delete') {
     r=await db.from(op.table).delete().eq('id', op.data.id); if(r&&r.error)throw r.error;
   } else if(op.action === 'insert') {
     r=await db.from(op.table).insert(stripMeta(op.data)); if(r&&r.error)throw r.error;
@@ -28145,17 +28162,19 @@ async function kitReceiveLine(o){
   if(kitCost>0)for(var q2=0;q2<plan.length;q2++){var pp=plan[q2];if(pp.i.kind!=='part')continue;try{await recordReceiptCost(pp.i.pn,pp.n,o.lineId,o.poId,kitCost*(shares[pp.i.pn]||0)/pp.i.qty);}catch(_ce){console.warn('[TGK] kit receipt cost:',_ce&&_ce.message);}}
   if(S.poLines[o.poId])S.poLines[o.poId]=S.poLines[o.poId].map(function(l){return l.id===o.lineId?Object.assign({},l,{qty_received:kitsDone,status:status,notes:lineUpd.notes}):l;});
   var gotTxt=plan.map(function(p){return p.n+' x '+dispSku(p.i.pn);}).join(', ');
-  if(o.quick)return {ok:true,stillDue:stillDue};
+  var _poW=S.purchases.find(function(x){return x.id===o.poId;});
+  var kitOp={action:'kitreceipt',table:'po_lines',lineId:o.lineId,poId:o.poId,pn:o.pn,poBefore:_poW&&_poW.status,prev:{qty_received:already,status:line.status,notes:line.notes||null},next:{qty_received:kitsDone,status:status,notes:lineUpd.notes},
+    moves:plan.map(function(p){return {kind:p.i.kind,id:p.i.rec.id,pn:p.i.pn,n:p.n,cost:(p.i.kind==='part'&&kitCost>0)?kitCost*(shares[p.i.pn]||0)/p.i.qty:0};})};
+  if(o.quick)return {ok:true,stillDue:stillDue,op:kitOp};
   await loadPOLines(o.poId);
   var lines=S.poLines[o.poId]||[],poBefore=S.purchases.find(function(x){return x.id===o.poId;});
   if(lines.every(poLineDone)){
-    if(poBefore)undoOps.push({action:'update',table:'purchases',data:{id:o.poId},prev:Object.assign({},stripMeta(poBefore))});
     var st=poDoneStatus(poBefore);
     await db.from('purchases').update({status:st,updated_at:new Date().toISOString()}).eq('id',o.poId);
     S.purchases=S.purchases.map(function(x){return x.id===o.poId?Object.assign({},x,{status:st}):x;});
   }
   S._onOrderMap=null;
-  pushUndoMulti('Check in kit '+o.pn+' on PO',undoOps);
+  pushUndoMulti('Check in kit '+o.pn+' on PO',[kitOp]);
   logAction('PO received (kit '+o.pn+'): '+gotTxt,'purchases',o.pn,null,{poId:o.poId,counts:counts,stillDue:stillDue}).catch(function(){});
   updateBadge();render();
   toast('Checked in kit '+dispSku(o.pn)+': '+(gotTxt||'nothing')+(closed?' \u2014 closed short: '+dueTxt+' not coming':(anyDue?' \u2014 still due: '+dueTxt:' \u2014 every part has arrived')),anyDue?8000:5000);
@@ -28237,7 +28256,7 @@ async function kitReverseStock(line,undoOps){
     return {ok:false,msg:(e&&e.message)||'a part could not be updated'};
   }
   S._kitRcv=S._kitRcv||{};S._kitRcv[line.id]={};S._onOrderMap=null;
-  return {ok:true};
+  return {ok:true,did:did};
 }
 // ---- small display helpers ----
 function kitTag(pn){
@@ -28780,6 +28799,24 @@ function costVariance(p){
  return Math.abs(pct)>=COST_VARIANCE_PCT?{pct:pct,last:lc,cur:uc}:null;
 }
 function costsToReview(){return (S.parts||[]).filter(function(p){return ('last_cost' in p)&&costVariance(p);});}
+// [v23.259] a receipt was taken back: put the part's cost back. Exact when this screen made the receipt and nothing changed the cost since;
+// otherwise the received units are averaged back out, and only if this receipt's price is still the part's latest. Anything unclear: the cost is left alone.
+async function receiptCostBack(pn,qty,lineId,poId,costOverride){
+ var part=partByPn(pn);if(!part||!('last_cost' in part))return;
+ qty=Number(qty)||0;if(!(qty>0))return;
+ var st=(S._rcCost||{})[lineId+'|'+part.id]||[],top=st[st.length-1],upd=null,avgNow=Number(part.avg_cost)||0;
+ if(top&&top.qty===qty&&Math.abs(top.avg-avgNow)<0.00005){upd=top.was;st.pop();}
+ else{
+  var line=((S.poLines&&S.poLines[poId])||[]).find(function(l){return l.id===lineId;}),cost=Number(costOverride)>0?Number(costOverride):(Number(line&&line.unit_cost)||0),left=Number(part.total_unpckgd)||0;
+  if(!(cost>0)||!(left>0)||!(avgNow>0)||Math.abs((Number(part.last_cost)||0)-cost)>0.00005)return;
+  var a=Math.round(((left+qty)*avgNow-qty*cost)/left*10000)/10000;
+  if(!(a>0))return;
+  upd={avg_cost:a};
+ }
+ var r=await db.from('parts').update(upd).eq('id',part.id);
+ if(r&&r.error){console.warn('[TGK] cost not put back:',r.error.message);return;}
+ S.parts=S.parts.map(function(x){return x.id===part.id?Object.assign({},x,upd):x;});S._partIdx=null;
+}
 async function recordReceiptCost(pn,qty,lineId,poId,costOverride){
  var part=partByPn(pn);if(!part||!('last_cost' in part))return null;    // a finished good, or part_costs.sql has not been run: nothing to record
  var line=((S.poLines&&S.poLines[poId])||[]).find(function(l){return l.id===lineId;});
@@ -28791,8 +28828,10 @@ async function recordReceiptCost(pn,qty,lineId,poId,costOverride){
  avg=Math.round(avg*10000)/10000;
  var upd={last_cost:cost,last_cost_at:new Date().toISOString(),avg_cost:avg};
  if(line&&line.source_reason&&('cost_ack' in part))upd.cost_ack=cost;   // [v23.235] backup price: counts in the average, not flagged for review
+ var _was={last_cost:part.last_cost==null?null:part.last_cost,last_cost_at:part.last_cost_at||null,avg_cost:part.avg_cost==null?null:part.avg_cost};if('cost_ack' in part)_was.cost_ack=part.cost_ack==null?null:part.cost_ack;
  var r=await db.from('parts').update(upd).eq('id',part.id);
  if(r&&r.error){console.warn('[TGK] receipt cost not recorded:',r.error.message);return null;}
+ S._rcCost=S._rcCost||{};var _rk=lineId+'|'+part.id;(S._rcCost[_rk]=S._rcCost[_rk]||[]).push({qty:qty,avg:avg,was:_was});   // [v23.259] what the costs were before this receipt
  S.parts=S.parts.map(function(x){return x.id===part.id?Object.assign({},x,upd):x;});S._partIdx=null;
  var v=costVariance(Object.assign({},part,upd));
  if(v)toast('<span class="ic ic-alert"></span>'+escHtml(dispSku(pn))+' was received at '+fc(cost)+(v.noCost?' and has no cost on file':(', '+Math.abs(v.pct).toFixed(0)+'% '+(v.pct>0?'above':'below')+' its cost of '+fc(part.unit_cost)))+'. Review it from the Dashboard.',9000);
@@ -30240,8 +30279,8 @@ async function createPOFromSuggestion(pn, vendor, qty, cost, desc, _noKit) {
     updated_at:new Date().toISOString()
   }).select().single();
   if(error){toast('Error: '+error.message);return;}
-  const{data:lineData}=await db.from('po_lines').insert({po_id:data.id,pn,description:desc,qty_ordered:qty,unit_cost:cost,qty_received:0,status:'Pending'}).select().single();
-  S.poLines[data.id]=lineData?[lineData]:[{po_id:data.id,pn,description:desc,qty_ordered:qty,unit_cost:cost,qty_received:0,status:'Pending'}];
+  const _made=await poInsertLines(data.id,[{po_id:data.id,pn,description:desc,qty_ordered:qty,unit_cost:cost,qty_received:0,status:'Pending'}]);if(!_made)return;
+  S.poLines[data.id]=_made;
   // [FIX] Same missing existence guard as the other three PO-creation paths - the fourth and
   // last one that had this race against the realtime INSERT handler.
   if(!S.purchases.some(function(x){return x.id===data.id;}))S.purchases=[data,...S.purchases];
@@ -30249,26 +30288,31 @@ async function createPOFromSuggestion(pn, vendor, qty, cost, desc, _noKit) {
 }
 
 async function deduplicatePOs(){
+  // [v23.259] a duplicate is the same vendor, date AND identical lines, with nothing received and no tracking. Two real orders on one day are not duplicates.
   const groups={};
   S.purchases.forEach(p=>{
-    const k=(p.vendor||'')+'|'+(p.order_date||'');
+    const ls=S.poLines[p.id]||[];if(!ls.length)return;
+    const k=(p.vendor||'')+'|'+(p.order_date||'')+'|'+ls.map(l=>l.pn+':'+Number(l.qty_ordered)+':'+Number(l.unit_cost)).sort().join(',');
     (groups[k]=groups[k]||[]).push(p);
   });
-  const dupes=Object.values(groups).filter(g=>g.length>1);
-  if(!dupes.length){toast('No duplicate POs found <span class="ic ic-check"></span>');return;}
-  const count=dupes.reduce((t,g)=>t+g.length-1,0);
-  if(!confirm('Found '+count+' duplicate PO'+(count>1?'s':'')+' (same vendor + date). Delete them, keeping the oldest?'))return;
-  let deleted=0;
-  for(const group of dupes){
-    group.sort((a,b)=>a.id.localeCompare(b.id)); // keep first (oldest)
-    for(const po of group.slice(1)){
-      await db.from('po_lines').delete().eq('po_id',po.id);
-      await db.from('purchases').delete().eq('id',po.id);
-      S.purchases=S.purchases.filter(p=>p.id!==po.id);
-      deleted++;
-    }
+  const used=p=>(S.poLines[p.id]||[]).some(l=>Number(l.qty_received)>0)||(S.poTracking[p.id]||[]).length>0||['Draft','On Order'].indexOf(p.status)<0;
+  const extra=[];
+  Object.values(groups).filter(g=>g.length>1).forEach(g=>{
+    g.sort((a,b)=>(used(b)-used(a))||String(a.created_at||'').localeCompare(String(b.created_at||'')));
+    g.slice(1).forEach(p=>{if(!used(p))extra.push(p);});
+  });
+  if(!extra.length){toast('No duplicate POs found (same vendor, date and identical lines)',6000);return;}
+  if(!confirm('These are exact copies of another PO, with nothing received and no tracking:\n\n'+extra.map(p=>p.vendor+' '+(p.order_date||'')+' ('+(S.poLines[p.id]||[]).length+' lines)').join('\n')+'\n\nDelete them?'))return;
+  const ops=[];let deleted=0;
+  for(const po of extra){
+    const lines=S.poLines[po.id]||[];
+    const r=await db.from('purchases').delete().eq('id',po.id);
+    if(r&&r.error){toast('Not deleted ('+r.error.message+')',9000);continue;}
+    lines.forEach(l=>ops.push({action:'delete',table:'po_lines',data:l}));ops.push({action:'delete',table:'purchases',data:po});
+    S.purchases=S.purchases.filter(p=>p.id!==po.id);delete S.poLines[po.id];deleted++;
   }
-  toast(deleted+' duplicate PO'+(deleted>1?'s':'')+' removed');render();
+  if(ops.length)pushUndoMulti('Remove '+deleted+' duplicate PO'+(deleted===1?'':'s'),ops);
+  S._onOrderMap=null;toast(deleted+' duplicate PO'+(deleted===1?'':'s')+' removed');render();
 }
 
 async function createVendorPO(vendor){
@@ -30300,7 +30344,8 @@ async function createVendorPO(vendor){
   }).select().single();
   if(error){toast('Error: '+error.message);return;}
   const lines=need.map(x=>({po_id:po.id,pn:x.p.pn,description:x.p.description||'',qty_ordered:x.qty,unit_cost:costForQty(x.p,x.qty),qty_received:0,status:'Pending'}));
-  await db.from('po_lines').insert(lines);
+  const _made=await poInsertLines(po.id,lines);if(!_made)return;
+  S.poLines[po.id]=_made;
   // [FIX] Same missing existence guard as submitPOCart - without it, a realtime INSERT event for
   // this same just-created row can race this optimistic local update and add it twice.
   if(!S.purchases.some(function(x){return x.id===po.id;}))S.purchases=[po,...S.purchases];
@@ -30423,8 +30468,8 @@ async function confirmCreateSuggestedPOs(){
       }).select().single();
       if(error){toast('Error creating PO for '+vendor+': '+error.message);continue;}
       const lines=items.map(x=>({po_id:po.id,pn:x.p.pn,description:x.p.description||'',qty_ordered:x.oq,unit_cost:x.cost,qty_received:0,status:'Pending'}));
-      await db.from('po_lines').insert(lines);
-      S.poLines[po.id]=lines.map((l,i)=>({...l,id:'local-'+i}));
+      const _made=await poInsertLines(po.id,lines);if(!_made)continue;
+      S.poLines[po.id]=_made;
       // [FIX] Same missing existence guard as submitPOCart/createVendorPO - closes the same race
       // against the realtime INSERT handler for this table.
       if(!S.purchases.some(function(x){return x.id===po.id;}))S.purchases=[po,...S.purchases];
@@ -30549,6 +30594,7 @@ async function addPOTracking(poId){
   const eta=(document.getElementById('pot-eta')?.value||'').trim()||null;
   const note=document.getElementById('pot-note').value.trim();
   if(!tracking){toast('Enter a tracking number');return;}
+  if((S.poTracking[poId]||[]).some(t=>String(t.tracking_number||'').trim().toUpperCase()===tracking.toUpperCase())){toast('That tracking number is already on this PO');return;}
   const{data,error}=await db.from('po_tracking').insert({po_id:poId,carrier,tracking_number:tracking,notes:note,estimated_delivery:eta||null}).select().single();
   if(error){toast('Error: '+error.message+' — run the po_tracking SQL first');return;}
   if(!S.poTracking[poId])S.poTracking[poId]=[];
@@ -30643,17 +30689,24 @@ async function submitQuickReceive(poId){
     if(qty<=0)continue;
     toReceive.push({line,qty});
   }
+  const _over=toReceive.filter(x=>x.qty>poLineRem(x.line)).map(x=>dispSku(x.line.pn)+': '+x.qty+' counted, '+poLineRem(x.line)+' open');
+  if(_over.length&&!confirm('More than ordered:\n'+_over.join('\n')+'\n\nOK = add it all to stock\nCancel = stop and check the counts'))return;
+  if(S._rcvInFlight){toast('A receipt is already being saved - please wait');return;}
+  S._rcvInFlight=true;
   let received=0,skipped=lines.length-toReceive.length;
-  const qrFailed=[];
+  const qrFailed=[],qrOps=[];
   for(const{line,qty}of toReceive){
     try{
-      await checkInLineQuick(line.id,poId,line.pn,line.qty_ordered,line.qty_received||0,qty);
+      const _r=await checkInLineQuick(line.id,poId,line.pn,line.qty_ordered,line.qty_received||0,qty);
+      if(_r&&_r.op)qrOps.push(_r.op);
       received++;
     }catch(e){
       console.error('quick receive failed on line',line.pn,e);
-      qrFailed.push(line.pn);
+      qrFailed.push(line.pn+' ('+((e&&e.message)||'error')+')');
     }
   }
+  S._rcvInFlight=false;
+  if(qrOps.length)pushUndoMulti('Receive '+qrOps.length+' line'+(qrOps.length===1?'':'s')+' on PO',qrOps);
   await loadPOLines(poId);
   const updated=S.poLines[poId]||[];
   const allDone=updated.length>0&&updated.every(poLineDone);
@@ -30705,6 +30758,7 @@ async function submitQuickTracking(poId){
   const eta=(document.getElementById('qt-eta')?.value||'').trim()||null;
   const note=(document.getElementById('qt-note').value||'').trim();
   if(!tracking){toast('Enter a tracking number');return;}
+  if((S.poTracking[poId]||[]).some(t=>String(t.tracking_number||'').trim().toUpperCase()===tracking.toUpperCase())){toast('That tracking number is already on this PO');return;}
   const{data,error}=await db.from('po_tracking').insert({po_id:poId,carrier,tracking_number:tracking,notes:note||null,estimated_delivery:eta||null}).select().single();
   if(error){toast('Error: '+error.message+(error.message.includes('po_tracking')?' — run po_tracking SQL first':''));return;}
   if(!S.poTracking[poId])S.poTracking[poId]=[];
@@ -30883,6 +30937,105 @@ function renderPODetail(po) {
   }).join('')}`;
 }
 
+// [v23.259] ONE way to receive or give back units on a PO line: read the line fresh, then line + stock + history in one transaction.
+// sign +1 receives, -1 takes back. expect = the received count the screen showed; if the line moved since, nothing is written.
+async function poReceiptMove(o){
+  const fr=await db.from('po_lines').select('qty_received,qty_ordered,status').eq('id',o.lineId).maybeSingle();
+  if(fr.error||!fr.data)throw new Error(fr.error?fr.error.message:'that PO line no longer exists');
+  const had=Number(fr.data.qty_received)||0,ordered=Number(fr.data.qty_ordered)||0;
+  if(o.expect!=null&&had!==Number(o.expect)){await loadPOLines(o.poId);throw new Error('this line changed since your screen loaded (it now shows '+had+' received) - check it and try again');}
+  const now=Math.round((had+o.sign*o.qty)*1000)/1000;
+  if(now<0)throw new Error('only '+had+' is received on this line now - reverse it from the PO instead');
+  const closed=fr.data.status==='Closed Short';
+  const upd={qty_received:now,status:closed?'Closed Short':(now>=ordered?'Complete':(now>0?'Partial':'Pending')),updated_at:new Date().toISOString()};
+  if(!closed)upd.notes=(now>0&&now<ordered)?(Math.round((ordered-now)*1000)/1000)+' still outstanding':null;
+  const part=partByPn(o.pn),asm=part?null:findAsm(o.pn),rec=part||asm;
+  const ap=await erpApply({guards:[{table:'po_lines',id:o.lineId,field:'qty_received',equals_num:had}],updates:[{table:'po_lines',id:o.lineId,set:upd}],
+    moves:rec?[{kind:part?'part':'assembly',id:rec.id,delta:o.sign*o.qty}]:[],reason:o.reason,source:o.source||'po_receipt',reference_id:o.lineId});
+  if(ap&&!ap.ok){await loadPOLines(o.poId);throw new Error('this line was just changed by someone else - nothing was written');}
+  if(!ap){
+    const lu=await db.from('po_lines').update(upd).eq('id',o.lineId);
+    if(lu&&lu.error)throw new Error('line update failed: '+lu.error.message);
+    if(rec){const nq=await adjustStock(part?'part':'assembly',rec,o.sign*o.qty,{reason:o.reason,source:o.source||'po_receipt',reference_id:o.lineId,skipSync:true});
+      if(nq!==null&&part){syncShopifyTemplate(o.pn,nq);cascadeShopifySync(o.pn);}}
+  }
+  if(S.poLines[o.poId])S.poLines[o.poId]=S.poLines[o.poId].map(l=>l.id===o.lineId?Object.assign({},l,upd):l);
+  S._onOrderMap=null;
+  return {had:had,now:now,ordered:ordered};
+}
+// the PO's status after stock was taken back or an undo: closed only when every line is done
+async function poStatusAfter(poId,backTo){
+  await loadPOLines(poId);const po=S.purchases.find(p=>p.id===poId),ls=S.poLines[poId]||[];if(!po||!ls.length)return;
+  const all=ls.every(poLineDone),shut=po.status==='Received'||po.status==='Recovered';let ns=null;
+  if(all&&!shut&&['On Order','In Transit','Partial'].indexOf(po.status)>=0)ns=poDoneStatus(po);
+  else if(!all&&shut){
+    if(po.lost_at)ns='Lost';
+    else if(backTo&&['On Order','In Transit','Partial','Draft'].indexOf(backTo)>=0)ns=backTo;
+    else{if(!(S.poTracking[poId]||[]).length){try{await loadPOTracking(poId);}catch(_e){}}ns=(S.poTracking[poId]||[]).some(t=>String(t.tracking_number||'').trim())?'In Transit':'On Order';}
+  }
+  if(!ns||ns===po.status)return;
+  const r=await db.from('purchases').update({status:ns,updated_at:new Date().toISOString()}).eq('id',poId);
+  if(r&&r.error){toast('PO status not updated ('+r.error.message+')',9000);return;}
+  S.purchases=S.purchases.map(p=>p.id===poId?Object.assign({},p,{status:ns}):p);S._onOrderMap=null;
+}
+// undo / redo of a receipt (sign +1) or of a reversal (sign -1): a delta on the line as it is NOW, never an old row written back
+async function poApplyReceiptOp(op,dir,desc){
+  await poReceiptMove({lineId:op.lineId,poId:op.poId,pn:op.pn,qty:op.qty,sign:op.sign*dir,reason:(dir<0?'Undo: ':'Redo: ')+(desc||'PO receipt'),source:dir<0?'undo':'redo'});
+  try{if(op.sign*dir<0)await receiptCostBack(op.pn,op.qty,op.lineId,op.poId);else await recordReceiptCost(op.pn,op.qty,op.lineId,op.poId);}catch(_ce){console.warn('[TGK] cost on undo:',_ce&&_ce.message);}
+  await poStatusAfter(op.poId,op.sign*dir<0?op.poBefore:null);
+  if(op.sign*dir<0)await shpUnreceive(op.lineId,op.qty);
+}
+// [v23.259] undo / redo of a kit receipt (or of its reversal): the line and every part move together, refused if the line changed since.
+// op.moves are the signed units the original action made; op.prev / op.next are the line before and after it.
+async function poApplyKitOp(op,dir,desc){
+  const from=dir<0?op.next:op.prev,to=dir<0?op.prev:op.next;
+  const fr=await db.from('po_lines').select('qty_received,status,notes').eq('id',op.lineId).maybeSingle();
+  if(fr.error||!fr.data)throw new Error(fr.error?fr.error.message:'that PO line no longer exists');
+  if((Number(fr.data.qty_received)||0)!==(Number(from.qty_received)||0)||String(fr.data.notes||'')!==String(from.notes||''))throw new Error('this kit line changed since - use Un-receive on the PO instead');
+  const set={qty_received:Number(to.qty_received)||0,status:to.status||'Pending',notes:to.notes||null,updated_at:new Date().toISOString()};
+  const why=(dir<0?'Undo: ':'Redo: ')+(desc||'kit receipt');
+  const mv=op.moves.map(m=>({kind:m.kind,id:m.id,delta:m.n*dir}));
+  // source stays po_receipt: the kit screen counts what has arrived from these rows
+  const ap=await erpApply({guards:[{table:'po_lines',id:op.lineId,field:'qty_received',equals_num:Number(from.qty_received)||0}],updates:[{table:'po_lines',id:op.lineId,set:set}],moves:mv,reason:why,source:'po_receipt',reference_id:op.lineId});
+  if(ap&&!ap.ok)throw new Error('this kit line was just changed by someone else - nothing was written');
+  if(!ap){
+    const lu=await db.from('po_lines').update(set).eq('id',op.lineId);if(lu&&lu.error)throw new Error(lu.error.message);
+    for(const m of op.moves){const rec=(m.kind==='part'?S.parts:S.assemblies).find(x=>x.id===m.id);if(rec)await adjustStock(m.kind,rec,m.n*dir,{reason:why,source:'po_receipt',reference_id:op.lineId});}
+  }
+  for(const m of op.moves){if(m.kind!=='part'||!(m.cost>0))continue;
+    try{if(m.n*dir<0)await receiptCostBack(m.pn,Math.abs(m.n),op.lineId,op.poId,m.cost);else await recordReceiptCost(m.pn,Math.abs(m.n),op.lineId,op.poId,m.cost);}catch(_ce){console.warn('[TGK] kit cost on undo:',_ce&&_ce.message);}}
+  if(S._kitRcv)delete S._kitRcv[op.lineId];S._onOrderMap=null;
+  await kitLoadReceipts([op.lineId],true);
+  await poStatusAfter(op.poId,op.poBefore);
+  const less=(Number(from.qty_received)||0)-(Number(to.qty_received)||0);if(less>0)await shpUnreceive(op.lineId,less);
+}
+// the shipment screen keeps its own count per row: take reversed units off it too
+async function shpUnreceive(lineId,qty){
+  try{
+    const st=shpStore();let left=Number(qty)||0;
+    const rows=[];Object.keys(st.ships).forEach(t=>(st.ships[t].rows||[]).forEach(r=>{if(String(r.lineId)===String(lineId)&&r.got>0)rows.push({r:r,s:st.ships[t]});}));
+    if(!rows.length||!(left>0))return;
+    rows.sort((a,b)=>String(b.s.date||'').localeCompare(String(a.s.date||'')));
+    rows.forEach(x=>{if(left<=0)return;const n=Math.min(left,x.r.got);x.r.got-=n;left-=n;x.s.closed=false;});
+    SHP._lm=null;await shpSave(st);
+  }catch(e){console.warn('[shipments] reversal not reflected',e);}
+}
+// the one-line summary on the PO header (part, quantity) follows its lines
+async function poSyncHeader(poId){
+  try{
+    const po=S.purchases.find(p=>p.id===poId),ls=S.poLines[poId]||[];if(!po||!ls.length)return;
+    const n=ls.length,f=ls[0];
+    const upd={pn:n>1?f.pn+' +'+(n-1)+' more':f.pn,description:n>1?n+'-line PO':(f.description||''),qty:Math.round(ls.reduce((t,l)=>t+(Number(l.qty_ordered)||0),0)),unit_cost:n>1?0:(Number(f.unit_cost)||0),updated_at:new Date().toISOString()};
+    const r=await db.from('purchases').update(upd).eq('id',poId);
+    if(!(r&&r.error))S.purchases=S.purchases.map(p=>p.id===poId?Object.assign({},p,upd):p);
+  }catch(e){console.warn('[PO] header summary',e);}
+}
+// new PO lines must save, or the empty PO is removed again
+async function poInsertLines(poId,lines){
+  const r=await db.from('po_lines').insert(lines).select();
+  if(r&&r.error){await db.from('purchases').delete().eq('id',poId);S.purchases=S.purchases.filter(p=>p.id!==poId);toast('PO NOT created - its lines did not save ('+r.error.message+')',9000);return null;}
+  return (r&&r.data)||[];
+}
 async function checkInLine(lineId, poId, pn, qtyOrdered, qtyAlreadyReceived, opts) {
   // [AUDIT] One receipt at a time (a double-click used to receive twice), and the received count is read
   // fresh from the database instead of trusting the number baked into the button when the page drew.
@@ -30917,7 +31070,7 @@ async function _checkInLineImpl(lineId, poId, pn, qtyOrdered, qtyAlreadyReceived
   if(!partByPn(pn)&&!findAsm(pn)){
     if(!confirm(dispSku(pn)+' is not in Parts or Assemblies, so receiving it will NOT add any stock.\n\nOK = mark it received anyway (non-stock item)\nCancel = stop'))return;
   }
-  if(lineBefore)undoOps.push({action:'update',table:'po_lines',data:{id:lineId},prev:{...stripMeta(lineBefore)}});
+  if(surplus>0&&!confirm('That is '+surplus+' MORE than ordered ('+newReceived+' received of '+qtyOrdered+').\n\nOK = add all of it to stock\nCancel = stop and check the count'))return;
   const _lineUpd=remaining>0
     ?{qty_received:newReceived,status:'Partial',notes:remaining+' still outstanding',updated_at:new Date().toISOString()}
     :{qty_received:newReceived,status:'Complete',updated_at:new Date().toISOString()};
@@ -30935,7 +31088,6 @@ async function _checkInLineImpl(lineId, poId, pn, qtyOrdered, qtyAlreadyReceived
   }catch(_re){toast('Receipt NOT saved ('+_re.message+') - nothing was changed',9000);return;}
   if(_rAp&&!_rAp.ok){toast('This line was just received by someone else - nothing was added. Reloading it.',8000);await loadPOLines(poId);render();return;}
   if(_rAp&&_rAp.ok){
-    if(_rRec)undoOps.push({action:'update',table:_rPart?'parts':'assemblies',data:{..._rRec,[_rPart?'total_unpckgd':'total_on_hand']:((_rPart?_rRec.total_unpckgd:_rRec.total_on_hand)||0)+qty},prev:{..._rRec}});
   } else {
     const _lu=await db.from('po_lines').update(_lineUpd).eq('id',lineId);
     if(_lu&&_lu.error){toast('Receipt NOT saved ('+_lu.error.message+') - no stock was added',9000);return;}
@@ -30945,9 +31097,7 @@ async function _checkInLineImpl(lineId, poId, pn, qtyOrdered, qtyAlreadyReceived
       const po=S.purchases.find(p=>p.id===poId);
       const poRef=po?(' ['+po.vendor+(po.order_date?' '+po.order_date:'')+']'):'';
       const reason='PO Receipt'+poRef+lostRecvTag(poId)+(surplus>0?' (+'+surplus+' surplus)':'')+(remaining>0?' (partial \u2014 '+remaining+' outstanding)':'')+(note?' \u2014 '+note:'');
-      undoOps.push({action:'update',table:'parts',data:{...part,total_unpckgd:(part.total_unpckgd||0)+qty},prev:{...part}});
-      const newQty=await adjustStock('part',part,qty,{reason:reason,source:'po_receipt',skipSync:true});
-      if(adjustStock.lastCorrection){undoOps.push({action:'insert',table:'inv_corrections',data:adjustStock.lastCorrection});S.corrections=[adjustStock.lastCorrection,...S.corrections];}
+      const newQty=await adjustStock('part',part,qty,{reason:reason,source:'po_receipt',reference_id:lineId,skipSync:true});
       if(newQty!==null){syncShopifyTemplate(pn,newQty);cascadeShopifySync(pn);}
     } else {
       // [FIX E] Assembly received on a PO. Receiving was parts-only, so buying a finished sub-assembly
@@ -30957,9 +31107,7 @@ async function _checkInLineImpl(lineId, poId, pn, qtyOrdered, qtyAlreadyReceived
         const _po=S.purchases.find(p=>p.id===poId);
         const _poRef=_po?(' ['+_po.vendor+(_po.order_date?' '+_po.order_date:'')+']'):'';
         const _reason='PO Receipt'+_poRef+lostRecvTag(poId)+(surplus>0?' (+'+surplus+' surplus)':'')+(remaining>0?' (partial \u2014 '+remaining+' outstanding)':'')+(note?' \u2014 '+note:'');
-        undoOps.push({action:'update',table:'assemblies',data:{..._rasm,total_on_hand:(_rasm.total_on_hand||0)+qty},prev:{..._rasm}});
-        await adjustStock('assembly',_rasm,qty,{reason:_reason,source:'po_receipt'});
-        if(adjustStock.lastCorrection){undoOps.push({action:'insert',table:'inv_corrections',data:adjustStock.lastCorrection});S.corrections=[adjustStock.lastCorrection,...S.corrections];}
+        await adjustStock('assembly',_rasm,qty,{reason:_reason,source:'po_receipt',reference_id:lineId});
       }
     }
 
@@ -30975,8 +31123,8 @@ async function _checkInLineImpl(lineId, poId, pn, qtyOrdered, qtyAlreadyReceived
 
   await loadPOLines(poId);
   const lines = S.poLines[poId]||[];
+  undoOps.push({action:'receipt',table:'po_lines',lineId:lineId,poId:poId,pn:pn,qty:qty,sign:1,poBefore:poBefore&&poBefore.status});
   if(lines.every(poLineDone)){
-    if(poBefore)undoOps.push({action:'update',table:'purchases',data:{id:poId},prev:{...stripMeta(poBefore)}});
     const _doneSt=poDoneStatus(poBefore);
     await db.from('purchases').update({status:_doneSt,updated_at:new Date().toISOString()}).eq('id',poId);
     S.purchases = S.purchases.map(p=>p.id===poId?{...p,status:_doneSt}:p);
@@ -30998,13 +31146,13 @@ async function receiveAllLines(poId) {
   // On Order / In Transit. Mirrors submitQuickReceive and checkInLine now.
   const poBefore=S.purchases.find(p=>p.id===poId);
   const undoOps=[];
-  pending.forEach(function(l){undoOps.push({action:'update',table:'po_lines',data:{id:l.id},prev:Object.assign({},stripMeta(l))});});
   let done=0;const failed=[];
   for(const line of pending){
     const remaining=(line.qty_ordered||0)-(line.qty_received||0);
     if(remaining<=0)continue;
     try{
-      await checkInLineQuick(line.id,poId,line.pn,line.qty_ordered,line.qty_received||0,remaining);
+      const _r=await checkInLineQuick(line.id,poId,line.pn,line.qty_ordered,line.qty_received||0,remaining);
+      if(_r&&_r.op)undoOps.push(_r.op);
       done++;
     }catch(e){
       console.error('receive-all failed on line',line.pn,e);
@@ -31015,7 +31163,6 @@ async function receiveAllLines(poId) {
   const fresh=S.poLines[poId]||[];
   const allIn=fresh.length>0&&fresh.every(function(l){return poLineDone(l)||l.status==='Backordered';});
   if(allIn){
-    if(poBefore)undoOps.push({action:'update',table:'purchases',data:{id:poId},prev:Object.assign({},stripMeta(poBefore))});
     const _doneSt=poDoneStatus(poBefore);
     const up=await db.from('purchases').update({status:_doneSt,updated_at:new Date().toISOString()}).eq('id',poId);
     if(up&&up.error){toast('\u26a0 Lines received, but marking the PO '+_doneSt+' failed: '+up.error.message,9000);}
@@ -31034,70 +31181,38 @@ async function unreceiveLine(lineId, poId){
   const line=(S.poLines[poId]||[]).find(l=>l.id===lineId);
   if(!line||!(line.qty_received>0)){toast('Nothing received on this line');return;}
   if(!confirm(kitDef(line.pn)?('Reverse this receipt? '+line.qty_received+' x kit '+dispSku(line.pn)+': what it added ('+kitDescribe(line.pn,line.qty_received)+') will be REMOVED from stock and the line reset to Pending.'):('Reverse this receipt? '+line.qty_received+'× '+dispSku(line.pn)+' will be REMOVED from stock and the line reset to Pending.')))return;
-  const undoOps=[];
-  // [AUDIT] Reset the line first and check it saved; stock comes off only after that.
-  const _ul=await db.from('po_lines').update({qty_received:0,status:'Pending',notes:null,updated_at:new Date().toISOString()}).eq('id',lineId);
-  if(_ul&&_ul.error){toast('Reversal NOT saved ('+_ul.error.message+') - stock unchanged',9000);return;}
-  const _kitLine=!!kitDef(line.pn);
-  const part=_kitLine?null:partByPn(line.pn);
-  if(_kitLine){
+  const undoOps=[],_had=Number(line.qty_received)||0,_poWas=(S.purchases.find(p=>p.id===poId)||{}).status;
+  if(kitDef(line.pn)){
     // [v23.200] a kit: take off exactly what this line added, part by part
+    const _ul=await db.from('po_lines').update({qty_received:0,status:'Pending',notes:null,updated_at:new Date().toISOString()}).eq('id',lineId);
+    if(_ul&&_ul.error){toast('Reversal NOT saved ('+_ul.error.message+') - stock unchanged',9000);return;}
     const _kr=await kitReverseStock(line,undoOps);
     if(!_kr.ok){await db.from('po_lines').update({qty_received:line.qty_received,status:line.status||'Complete',notes:line.notes||null,updated_at:new Date().toISOString()}).eq('id',lineId);toast('Reversal NOT completed ('+_kr.msg+') - the line was put back as it was',9000);return;}
-  } else if(part){
-    undoOps.push({action:'update',table:'parts',data:{...part,total_unpckgd:(part.total_unpckgd||0)-line.qty_received},prev:{...part}});
-    const newQty=await adjustStock('part',part,-line.qty_received,{reason:'Receipt reversed (received in error)',source:'po_receipt',skipSync:true});
-    if(adjustStock.lastCorrection)undoOps.push({action:'insert',table:'inv_corrections',data:adjustStock.lastCorrection});
-    if(newQty!==null){syncShopifyTemplate(line.pn,newQty);cascadeShopifySync(line.pn);}
+    const _kit=kitResolve(line.pn),_sh=kitShares(line.pn,_kit),_kc=Number(line.unit_cost)||0,_costOf=p=>{const i=_kit&&_kit.items.find(x=>x.pn===p);return i&&i.kind==='part'&&_kc>0?_kc*(_sh[p]||0)/i.qty:0;};
+    const _mv=_kr.did.map(d=>({kind:d.kind,id:d.rec.id,pn:d.rec.pn,n:-d.n,cost:_costOf(d.rec.pn)}));
+    for(const m of _mv)if(m.kind==='part'&&m.cost>0){try{await receiptCostBack(m.pn,-m.n,lineId,poId,m.cost);}catch(_ce){}}
+    undoOps.length=0;undoOps.push({action:'kitreceipt',table:'po_lines',lineId:lineId,poId:poId,pn:line.pn,poBefore:_poWas,prev:{qty_received:_had,status:line.status,notes:line.notes||null},next:{qty_received:0,status:'Pending',notes:null},moves:_mv});
   } else {
-    // [FIX E] reverse an assembly receipt
-    const _rasm=findAsm(line.pn);
-    if(_rasm){
-      undoOps.push({action:'update',table:'assemblies',data:{..._rasm,total_on_hand:(_rasm.total_on_hand||0)-line.qty_received},prev:{..._rasm}});
-      await adjustStock('assembly',_rasm,-line.qty_received,{reason:'Receipt reversed (received in error)',source:'po_receipt'});
-      if(adjustStock.lastCorrection)undoOps.push({action:'insert',table:'inv_corrections',data:adjustStock.lastCorrection});
-    }
+    try{await poReceiptMove({lineId:lineId,poId:poId,pn:line.pn,qty:_had,sign:-1,expect:_had,reason:'Receipt reversed (received in error)'});try{await receiptCostBack(line.pn,_had,lineId,poId);}catch(_ce){}}
+    catch(e){toast('Reversal NOT saved ('+e.message+')',9000);render();return;}
+    undoOps.push({action:'receipt',table:'po_lines',lineId:lineId,poId:poId,pn:line.pn,qty:_had,sign:-1,poBefore:_poWas});
   }
-  undoOps.push({action:'update',table:'po_lines',data:{id:lineId},prev:{...stripMeta(line)}});
-  const po=S.purchases.find(p=>p.id===poId);
-  if(po&&(po.status==='Received'||po.status==='Recovered')){
-    undoOps.push({action:'update',table:'purchases',data:{id:poId},prev:{...stripMeta(po)}});
-    const _backSt=po.lost_at?'Lost':'On Order';
-    await db.from('purchases').update({status:_backSt,updated_at:new Date().toISOString()}).eq('id',poId);
-    S.purchases=S.purchases.map(p=>p.id===poId?{...p,status:_backSt}:p);
-  }
-  await loadPOLines(poId);
-  pushUndoMulti('Un-receive '+line.qty_received+'× '+dispSku(line.pn),undoOps);
-  if(line.status==='Partial'||line.status==='Backordered')toast('Receipt reversed — '+line.qty_received+'× '+dispSku(line.pn)+' removed from stock, line reset to Pending.');
-  else toast('Receipt reversed — '+line.qty_received+'× '+dispSku(line.pn)+' removed from stock, line reset');
+  await poStatusAfter(poId,null);
+  await shpUnreceive(lineId,_had);
+  pushUndoMulti('Un-receive '+_had+'× '+dispSku(line.pn),undoOps);
+  logAction('PO receipt reversed: '+_had+' x '+line.pn,'purchases',line.pn,null,{qty:_had,poId}).catch(()=>{});
+  toast('Receipt reversed — '+_had+'× '+dispSku(line.pn)+' removed from stock, line reset');
   updateBadge();render();
 }
 
 async function checkInLineQuick(lineId, poId, pn, qtyOrdered, qtyAlreadyReceived, qty) {
   if(kitDef(pn))return await kitReceiveLine({lineId:lineId,poId:poId,pn:pn,qtyOrdered:qtyOrdered,qtyAlready:qtyAlreadyReceived,qty:qty,counts:null,note:'',quick:true});   // [v23.200] a kit: every part, expected counts
   if(!partByPn(pn)&&!findAsm(pn))throw new Error('not in Parts or Assemblies - receive it on its own line'); // [AUDIT] was marked received with no stock and no message
-  const newReceived = qtyAlreadyReceived + qty;
-  const _lineUp=await db.from('po_lines').update({qty_received:newReceived,status:'Complete',updated_at:new Date().toISOString()}).eq('id',lineId);
-  // Stock must never move on a line whose receipt did not persist - that would leave
-  // inventory up with the PO line still showing outstanding.
-  if(_lineUp&&_lineUp.error)throw new Error('line update failed: '+_lineUp.error.message);
-  const part = partByPn(pn);
-  if(part){
-    const po=S.purchases.find(p=>p.id===poId);
-    const poRef=po?(' ['+po.vendor+(po.order_date?' '+po.order_date:'')+']'):'';
-    const newQty=await adjustStock('part',part,qty,{reason:'PO Receipt \u2014 Bulk'+poRef+lostRecvTag(poId),source:'po_receipt',skipSync:true});
-    if(newQty!==null){syncShopifyTemplate(pn,newQty);cascadeShopifySync(pn);}
-  } else {
-    // [FIX E] assembly received via bulk receive-all
-    const _rasm=findAsm(pn);
-    if(_rasm){
-      const _po=S.purchases.find(p=>p.id===poId);
-      const _poRef=_po?(' ['+_po.vendor+(_po.order_date?' '+_po.order_date:'')+']'):'';
-      await adjustStock('assembly',_rasm,qty,{reason:'PO Receipt \u2014 Bulk'+_poRef+lostRecvTag(poId),source:'po_receipt'});
-    }
-  }
+  const po=S.purchases.find(p=>p.id===poId),ref=po?(' ['+po.vendor+(po.order_date?' '+po.order_date:'')+']'):'';
+  await poReceiptMove({lineId:lineId,poId:poId,pn:pn,qty:qty,sign:1,expect:Number(qtyAlreadyReceived)||0,reason:'PO Receipt \u2014 Bulk'+ref+lostRecvTag(poId)});
   try{await recordReceiptCost(pn,qty,lineId,poId);}catch(_ce){console.warn('[TGK] receipt cost:',_ce&&_ce.message);}   // (v23.91)
- if(S.poLines[poId]) S.poLines[poId]=S.poLines[poId].map(l=>l.id===lineId?{...l,qty_received:newReceived,status:'Complete'}:l);
+  logAction('PO received: '+qty+' x '+pn,'purchases',pn,null,{qty,poId}).catch(()=>{});
+  return {ok:true,op:{action:'receipt',table:'po_lines',lineId:lineId,poId:poId,pn:pn,qty:qty,sign:1,poBefore:po&&po.status}};
 }
 
 // ===================================================================================================
@@ -31239,6 +31354,7 @@ async function submitPOLine(poId) {
   S.poLines[poId].push(data);
   await pvApplyReason(poId,data,_why);
   const _with=await altAddPartners(poId,pn,qty);
+  await poSyncHeader(poId);
   closeModal();render();toast(_with.length?'Line added, plus '+_with.join(', ')+' (arrives with it)':'Line added',_with.length?6000:undefined);
 }
 
@@ -31258,7 +31374,7 @@ async function closePOLineShort(lineId,poId){
   const l=(S.poLines[poId]||[]).find(x=>x.id===lineId); if(!l)return;
   const rem=Math.max(0,(l.qty_ordered||0)-(l.qty_received||0));
   if(!confirm('Close '+dispSku(l.pn)+' short?\n\n'+(l.qty_received||0)+' of '+(l.qty_ordered||0)+' received. The other '+rem+' will stop counting as on order. Stock is not changed.'))return;
-  const prev={...stripMeta(l)};
+  const prev={status:l.status,notes:l.notes||null};
   const r=await db.from('po_lines').update({status:'Closed Short',notes:rem+' not shipped (closed short)',updated_at:new Date().toISOString()}).eq('id',lineId);
   if(r.error){toast('Not closed ('+r.error.message+')',9000);return;}
   await loadPOLines(poId); S._onOrderMap=null;
@@ -31268,7 +31384,7 @@ async function closePOLineShort(lineId,poId){
 }
 async function reopenPOLine(lineId,poId){
   const l=(S.poLines[poId]||[]).find(x=>x.id===lineId); if(!l)return;
-  const prev={...stripMeta(l)}, st=(l.qty_received||0)>0?'Partial':'Pending';
+  const prev={status:l.status,notes:l.notes||null}, st=(l.qty_received||0)>0?'Partial':'Pending';
   const r=await db.from('po_lines').update({status:st,notes:null,updated_at:new Date().toISOString()}).eq('id',lineId);
   if(r.error){toast('Not reopened ('+r.error.message+')',9000);return;}
   await loadPOLines(poId); S._onOrderMap=null;
@@ -31287,6 +31403,7 @@ async function deletePOLine(lineId, poId) {
   if(S.poLines[poId]) S.poLines[poId]=S.poLines[poId].filter(l=>l.id!==lineId);
   if(_ln)pushUndoMulti('Remove PO line '+dispSku(_ln.pn),[{action:'delete',table:'po_lines',data:{..._ln}}]);
   S._onOrderMap=null;
+  await poSyncHeader(poId);
   render();toast('Line removed');
 }
 
@@ -31318,7 +31435,7 @@ async function submitEditPOLine(lineId, poId){
   if(S.poLines[poId]){
     S.poLines[poId]=S.poLines[poId].map(function(l){return l.id===lineId?Object.assign({},l,payload):l;});
   }
-  S._onOrderMap=null; try{await _rollupPOStatus(poId);}catch(_e){console.warn('[PO] roll-up failed',_e);}
+  S._onOrderMap=null; await poSyncHeader(poId); try{await _rollupPOStatus(poId);}catch(_e){console.warn('[PO] roll-up failed',_e);}
   logAction('Edited PO line '+(_prevLine?dispSku(_prevLine.pn):'')+((_prevLine&&_prevLine.pn!==pn)?(' \u2192 '+pn):'')+' (qty '+(_prevLine?_prevLine.qty_ordered:'?')+'\u2192'+qty+', cost '+(_prevLine?_prevLine.unit_cost:'?')+'\u2192'+cost+')','po_lines',_prevLine?_prevLine.pn:null,_prevLine||null,payload).catch(function(){});
   closeModal();render();toast('Line updated');
 }
@@ -31336,7 +31453,7 @@ async function submitEditPOHeader(poId){
   const notes=document.getElementById('eph-notes').value.trim();
   const freight=parseFloat(document.getElementById('eph-freight')?.value)||0;
   if(!vendor){toast('Vendor required');return;}
-  const payload={vendor,expected_date:arrival,order_date:orderDate,notes,freight_cost:freight,updated_at:new Date().toISOString()};
+  const payload={vendor,arrival_date:arrival,order_date:orderDate,notes,freight_cost:freight,updated_at:new Date().toISOString()};
   const _prevPO=S.purchases.find(function(p){return p.id===poId;});
   const{error}=await db.from('purchases').update(payload).eq('id',poId);
   if(error){toast('Error: '+error.message);return;}
@@ -31641,9 +31758,11 @@ async function shpReceive(t,only){   // only = row number for a single-line chec
   var units=todo.reduce(function(a,x){return a+x.q;},0);
   if(!(one&&!over.length)&&!confirm('Receive '+todo.length+' line'+(todo.length===1?'':'s')+' ('+units+' units) from shipment '+t+' into stock?'+(over.length?'\n\nMORE than the PO has open:\n'+over.join('\n'):'')+(noLine.length?'\n\nSkipped, not matched to a PO: '+noLine.join(', '):'')))return;
   SHP.busy=true;render();
-  var ok=0,failed=[],pos={};
+  var ok=0,failed=[],pos={},ops=[];
   for(var i=0;i<todo.length;i++){var x=todo[i];
-    try{await checkInLineQuick(x.line.id,x.po.id,x.line.pn,x.line.qty_ordered,x.line.qty_received||0,x.q);
+    try{var cur=(S.poLines[x.po.id]||[]).find(function(l){return l.id===x.line.id;})||x.line;   // two rows can share one PO line
+      var rr=await checkInLineQuick(x.line.id,x.po.id,x.line.pn,x.line.qty_ordered,cur.qty_received||0,x.q);
+      if(rr&&rr.op)ops.push(rr.op);
       ok++;pos[x.po.id]=1;
       Object.keys(st.ships).forEach(function(tt){(st.ships[tt].rows||[]).forEach(function(r){if(r.k===x.r.k)r.lineId=x.line.id;});});   // remember which PO line this row belongs to
       x.r.got=(x.r.got||0)+x.q;delete SHP.draft[t+'|'+x.r.k];
@@ -31652,6 +31771,7 @@ async function shpReceive(t,only){   // only = row number for a single-line chec
   var ids=Object.keys(pos);
   for(var j=0;j<ids.length;j++){try{await loadPOLines(ids[j]);await _rollupPOStatus(ids[j]);}catch(e){console.warn('[shipments] PO refresh',e);}}
   await shpSave(st);
+  if(ops.length)pushUndoMulti('Receive shipment '+t,ops);
   try{S._onOrderMap=null;logAction('Shipment '+t+' checked in: '+ok+' line'+(ok===1?'':'s'),'purchases',null,null,{tracking:t,lines:ok,units:units}).catch(function(){});}catch(e){}
   SHP.busy=false;try{updateBadge();}catch(e){}render();
   toast((failed.length?'\u26a0 ':'\u2713 ')+ok+' line'+(ok===1?'':'s')+' received from shipment '+t+(failed.length?' \u2014 '+failed.length+' FAILED: '+failed[0]:''),failed.length?10000:6000);
@@ -42036,7 +42156,7 @@ function _erpApplyLocal(moves,skipSync){
     if(isAsm)S.assemblies=S.assemblies.map(function(x){return String(x.id)===String(m.id)?Object.assign({},x,patch):x;});
     else S.parts=S.parts.map(function(x){return String(x.id)===String(m.id)?Object.assign({},x,patch):x;});
     S.corrections=[{pn:m.pn,previous_qty:Number(m.prev),new_qty:Number(m.new),adjustment:Number(m.delta),created_at:new Date().toISOString(),user_email:S.currentUser||null}].concat(S.corrections||[]);
-    if(!skipSync){try{if(isAsm)syncShopifyTemplate(m.pn,Number(m.new));else cascadeShopifySync(m.pn);}catch(_){}}
+    if(!skipSync){try{syncShopifyTemplate(m.pn,Number(m.new));if(!isAsm)cascadeShopifySync(m.pn);}catch(_){}}
   });
 }
 var _adjustRpcMissing=false;
@@ -45699,7 +45819,7 @@ function _workflowAlerts() {
     alerts.push({level:'yellow',icon:'<span class="ic ic-alert"></span>',text:openWarrantyClaims.length+' open customer resolution claim'+(openWarrantyClaims.length!==1?'s':'')+' awaiting action',nav:"nav('warranty')",lbl:'View Claims'});
   }
 
-  var latePOLines=S.purchases.filter(function(p){return p.status==='Ordered'&&p.expected_date&&p.expected_date<today;});
+  var latePOLines=S.purchases.filter(function(p){return p.status==='Ordered'&&p.arrival_date&&p.arrival_date<today;});
   if(latePOLines.length>overduePOs.length){
   }
 
@@ -47868,7 +47988,7 @@ function poEta(p){
     if(!best||String(t.created_at||'')>String(best.created_at||''))best=t;
   });
   if(best)return {ms:_poD(best.estimated_delivery),src:best.carrier===PO_VU?'vendor':'carrier tracking'};
-  if(p.expected_date)return {ms:_poD(p.expected_date),src:'PO expected date'};
+  if(p.arrival_date)return {ms:_poD(p.arrival_date),src:'PO expected date'};
   if(p.order_date){
     var lt=0;
     var lines=S.poLines[p.id]||[];
@@ -48027,9 +48147,9 @@ async function poSubmitVendorUpdate(poId){
   if(r.error){toast('Update not saved: '+r.error.message,7000);return;}
   if(st!=='No reply'&&eta){
     var po=S.purchases.find(function(p){return p.id===poId;});
-    if(po&&po.expected_date!==eta){
-      var u=await db.from('purchases').update({expected_date:eta,updated_at:new Date().toISOString()}).eq('id',poId);
-      if(!u.error)S.purchases=S.purchases.map(function(p){return p.id===poId?Object.assign({},p,{expected_date:eta}):p;});
+    if(po&&po.arrival_date!==eta){
+      var u=await db.from('purchases').update({arrival_date:eta,updated_at:new Date().toISOString()}).eq('id',poId);
+      if(!u.error)S.purchases=S.purchases.map(function(p){return p.id===poId?Object.assign({},p,{arrival_date:eta}):p;});
     }
   }
   S.poVendorUpd=S.poVendorUpd||{};(S.poVendorUpd[poId]=S.poVendorUpd[poId]||[]).push(r.data);
