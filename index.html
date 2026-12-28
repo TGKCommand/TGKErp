@@ -712,7 +712,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.251';
+const TGK_ERP_VERSION = 'v23.253';
 const TGK_ERP_BUILD_DATE = '2026-12-28';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -852,6 +852,7 @@ function buildLookupMaps(){
   const ap={},pp={};
   S.assemblies.forEach(function(a){ if(a.pn&&ap[a.pn]===undefined)ap[a.pn]=a; });
   S.parts.forEach(function(x){ if(x.pn&&pp[x.pn]===undefined)pp[x.pn]=x; });
+  if(typeof altPairs==='function'&&typeof ALT!=='undefined'){var al=altPairs();Object.keys(al).forEach(function(k){if(!pi[k])pi[k]=al[k];if(!pp[k])pp[k]=al[k];});}   // [v23.253] alternate SKUs resolve to their part
   S._asmByPn=ap;S._partByPn=pp;
   S._asmIdx=ai;S._partIdx=pi;
 }
@@ -1958,6 +1959,7 @@ async function loadAll(){
     S.dealers=dealers.data||[];
     S.vendors=vendors.data||[];
     await pvLoad();   // [v23.235] backup vendors
+    await altLoad();  // [v23.253] alternate SKUs and arrives-with links
     (settings.data||[]).forEach(s=>S.settings[s.key]=s.value);
     if(S.settings.shopify)Object.assign(S.shopify,S.settings.shopify);
     if(S.settings.shipstation)Object.assign(S.shipstation,S.settings.shipstation);
@@ -21241,6 +21243,7 @@ function openModal(type,data){
     body=`<div class="form-row cols-2">${fi('m-pn','Part #',data.pn||'',data.id?'title="Edit SKU — renaming will update all BOM references"':'')}
     <div class="form-group"><label class="form-label">Vendor</label>${buildVendorSelect('m-vendor',data.vendor||'')}</div></div>
     <div class="form-row">${fi('m-desc','Description',data.description||'')}</div>
+    ${data.id?altPartBlockHtml(data.id):''}
     <div class="form-row cols-2">
     <div class="form-group"><label class="form-label">Category</label>${buildCatCascade('m-cat','parts',data.category||'')}</div>
     ${fi('m-cost','Base Unit Cost',data.unit_cost||0,'type="number" step="0.0001"')}</div>
@@ -31121,9 +31124,10 @@ function poPickSearch(q,vendor){
   var toks=q.split(/\s+/),out=[];
   var add=function(it,kind){
     var pn=String(it.pn||'').toLowerCase(),ns=String(it.new_sku||'').toLowerCase(),desc=String(it.description||'').toLowerCase();
-    var hay=pn+' '+ns+' '+desc+' '+String(it.category||'').toLowerCase()+' '+String(it.vendor||'').toLowerCase();
+    var alts=kind==='part'?altList(it.id).map(function(r){return String(r.alt_sku).toLowerCase();}):[];
+    var hay=pn+' '+ns+' '+desc+' '+String(it.category||'').toLowerCase()+' '+String(it.vendor||'').toLowerCase()+' '+alts.join(' ');
     if(!toks.every(function(t){return hay.indexOf(t)>=0;}))return;
-    var sc=(pn===q||ns===q)?0:((pn.indexOf(q)===0||ns.indexOf(q)===0)?1:((pn.indexOf(q)>=0||ns.indexOf(q)>=0)?2:3));
+    var sc=(pn===q||ns===q||alts.indexOf(q)>=0)?0:((pn.indexOf(q)===0||ns.indexOf(q)===0)?1:((pn.indexOf(q)>=0||ns.indexOf(q)>=0)?2:3));
     if(vendor&&it.vendor&&String(it.vendor).toLowerCase()===String(vendor).toLowerCase())sc-=0.5; // this PO's vendor first
     if(it.discontinued||(kind==='assembly'&&typeof isDev==='function'&&isDev(it)))sc+=5;
     out.push({it:it,kind:kind,sc:sc});
@@ -31221,7 +31225,8 @@ function openAddPOLine(poId) {
 
 async function submitPOLine(poId) {
   const _why=(document.getElementById('pv-reason')||{}).value||null;
-  const pn=document.getElementById('pol-pn').value.trim();
+  let pn=document.getElementById('pol-pn').value.trim();
+  pn=altMain(pn)||pn;   // [v23.253] an alternate number goes on the PO as the main SKU
   const qty=parseFloat(document.getElementById('pol-qty').value)||0;
   const cost=parseFloat(document.getElementById('pol-cost').value)||0;
   const desc=document.getElementById('pol-desc').value.trim();
@@ -31232,7 +31237,8 @@ async function submitPOLine(poId) {
   if(!S.poLines[poId]) S.poLines[poId]=[];
   S.poLines[poId].push(data);
   await pvApplyReason(poId,data,_why);
-  closeModal();render();toast('Line added');
+  const _with=await altAddPartners(poId,pn,qty);
+  closeModal();render();toast(_with.length?'Line added, plus '+_with.join(', ')+' (arrives with it)':'Line added',_with.length?6000:undefined);
 }
 
 async function _rollupPOStatus(poId){ // [v23.33] re-derive the PO's status from its lines; returns the PO's previous row when it changed
@@ -31365,7 +31371,7 @@ function shpCsv(text){   // small CSV reader: quoted fields, doubled quotes, com
   return rows;
 }
 function shpCarrier(t){t=String(t||'').trim().toUpperCase();if(/^1Z/.test(t))return 'UPS';if(/^\d{12}$|^\d{15}$|^\d{20}$/.test(t))return 'FedEx';if(/^\d{10}$/.test(t))return 'DHL';if(/^9\d{19,25}$/.test(t))return 'USPS';return 'Other';}
-function shpCanon(pn){pn=String(pn||'').trim();if(!pn)return '';var x=null;try{x=partByPn(pn)||findAsm(pn);}catch(e){}return String((x&&x.pn)||pn).toUpperCase();}
+function shpCanon(pn){pn=String(pn||'').trim();if(!pn)return '';var x=null;try{x=partByPn(pn)||findAsm(pn)||partByPn(pn.toUpperCase());}catch(e){}return String((x&&x.pn)||pn).toUpperCase();}
 // Turn the vendor file into shipments keyed by tracking number. Returns {ships:{}, lines:n} or {err:'...'}.
 function shpParse(text,fileName){
   var rows=shpCsv(text);if(rows.length<2)return {err:'That file has no rows.'};
@@ -31542,7 +31548,8 @@ function shpIssues(){
     es.forEach(function(e){exp=Math.max(exp,e.r.exp!=null?e.r.exp:(e.r.inTransit||0));got+=(e.r.got||0);if(shpShipState(e.s)!=='done')allDone=false;if(e.r.lineId&&!line){var f=shpFindLine(e.r.lineId);if(f)line=f.line;}});
     got=Math.max(got,Math.min(exp,es.reduce(function(n,e){return n+shpGot(e.r);},0)));   // [v23.251] same counts the shipment screen shows
     if(line&&r0.base!=null&&!(r0.manual&&Object.keys(by).filter(function(o){return by[o][0].r.lineId===r0.lineId;}).length>1))got=Math.max(got,(line.qty_received||0)-r0.base);   // receipts made on the PO page count too
-    var diff=got-exp;if(diff<0){var ln=line||shpLineOf(r0);if(ln&&poLineRem(ln)<=0&&Number(ln.qty_received)>0)diff=0;}   // [v23.251] a PO line that is all in is not short
+    var diff=got-exp;if(diff<0){var ln=line||shpLineOf(r0);if(ln&&poLineRem(ln)<=0&&Number(ln.qty_received)>0)diff=0;else if(ln)diff=-Math.min(-diff,poLineRem(ln));}   // [v23.251] a PO line that is all in is not short; [v23.252] never short by more than the PO still has open
+    if(diff>0){var ol=line||shpLineOf(r0);if(ol&&Number(ol.qty_ordered)>0)diff=Math.min(diff,Math.max(0,(Number(ol.qty_received)||0)-Number(ol.qty_ordered)));}   // [v23.252] over means more than was ordered
     if(diff>0||(allDone&&diff<0))out.push({pn:r0.pn,desc:r0.desc,odate:r0.odate,exp:exp,got:got,diff:diff,ships:es.map(function(e){return e.s.tracking;}),slips:es.map(function(e){return e.s.slip;}).filter(Boolean)});
   });
   return out.sort(function(a,b){return a.pn.localeCompare(b.pn);});
@@ -31685,9 +31692,9 @@ function shpBodyHtml(){
   var cur=(!q&&list.find(function(s){return s.tracking===SHP.tab;}))||vis.find(function(s){return s.tracking===SHP.tab;})||vis.find(function(s){return shpShipState(s)!=='done';})||vis[0];
   // totals across every shipment
   var seen={},tot={lines:0,ok:0,pick:0,none:0};
-  list.forEach(function(s){var pl=shpOpenLines(s.vendor);(s.rows||[]).forEach(function(r){if(seen[r.k])return;seen[r.k]=1;tot.lines++;var m=shpMatch(s.vendor,r,pl);if(m.state==='pick')tot.pick++;else if(m.state==='none')tot.none++;else tot.ok++;});});
+  list.filter(function(s){return shpShipState(s)!=='done';}).forEach(function(s){var pl=shpOpenLines(s.vendor);(s.rows||[]).forEach(function(r){if(seen[r.k])return;seen[r.k]=1;tot.lines++;var m=shpMatch(s.vendor,r,pl);if(m.state==='pick')tot.pick++;else if(m.state==='none')tot.none++;else tot.ok++;});});
   var vendor=(cur&&cur.vendor)||(list[0]&&list[0].vendor)||'';
-  var sum='<div style="display:flex;gap:18px;flex-wrap:wrap;align-items:center;margin-bottom:8px;font-size:var(--t-sm)"><span><b>'+tot.lines+'</b> lines</span><span><b>'+list.length+'</b> shipments</span><span style="color:var(--green)"><b>'+tot.ok+'</b> matched</span>'
+  var sum='<div style="display:flex;gap:18px;flex-wrap:wrap;align-items:center;margin-bottom:8px;font-size:var(--t-sm)"><span><b>'+tot.lines+'</b> lines</span><span><b>'+list.filter(function(s){return shpShipState(s)!=='done';}).length+'</b> open shipments</span><span style="color:var(--green)"><b>'+tot.ok+'</b> matched</span>'
     +(tot.pick?'<span style="color:var(--orange)"><b>'+tot.pick+'</b> need a pick</span>':'')+(tot.none?'<span style="color:var(--red)"><b>'+tot.none+'</b> not found</span>':'')
     +(function(){var n=shpIssues().length;return '<button type="button" class="btn btn-sm" style="margin-left:auto'+(n?';color:var(--red);border-color:rgba(220,38,38,.35)':'')+'" onclick="SHP.report=!SHP.report;render()">'+(SHP.report?'Back to shipments':'Short / over'+(n?' ('+n+')':''))+'</button>';})()
     +'<span class="t3s">Vendor <select class="form-input" style="width:auto;padding:3px 8px;font-size:var(--t-sm)" onchange="shpVendor(this.value)" title="Whose POs these shipments are matched against"><option value="">Any vendor</option>'+vendors.map(function(v){return '<option value="'+escHtml(v)+'"'+(v===vendor?' selected':'')+'>'+escHtml(v)+'</option>';}).join('')+'</select></span></div>';
@@ -32510,11 +32517,11 @@ function hdPlan(){
   return plan;
 }
 window.hdPlan=hdPlan;
-async function hdPush(orders,mode,split){
+async function hdPush(orders,mode,split,manual){
   var out=[];
   for(var i=0;i<orders.length;i+=5){
     var chunk=orders.slice(i,i+5);
-    var res=await fetch(SUPA_URL+'/functions/v1/shipstation-ship',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+SUPA_KEY},body:JSON.stringify({action:'hold_desk_apply',orders:chunk,mode:mode,split:split===true})});
+    var res=await fetch(SUPA_URL+'/functions/v1/shipstation-ship',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+SUPA_KEY},body:JSON.stringify({action:'hold_desk_apply',orders:chunk,mode:mode,split:split===true,manual:manual===true})});
     var d=await res.json().catch(function(){return {};});
     if(!res.ok){chunk.forEach(function(n){out.push({order:n,result:'error',why:d.error||('HTTP '+res.status)});});break;}
     (d.results||[]).forEach(function(r){out.push(r);});
@@ -32545,7 +32552,7 @@ async function hdApply(orders,mode,who,split){
     if(!orders.length)return{ok:[],bad:[]};
   }
   var res=[],ok=[],bad=[];
-  try{res=await hdPush(orders,mode,split);}catch(e){res=orders.map(function(n){return{order:n,result:'error',why:(e&&e.message)||'no connection'};});}
+  try{res=await hdPush(orders,mode,split,who!=='auto');}catch(e){res=orders.map(function(n){return{order:n,result:'error',why:(e&&e.message)||'no connection'};});}
   res.forEach(function(r){
     if(r.result==='released'||r.result==='held'||r.result==='already'){ok.push(r);
       S._hdRecent=S._hdRecent||{};S._hdRecent[hdBare(r.order)]=Date.now();if(S._hdNF)delete S._hdNF[r.order];
@@ -50399,6 +50406,119 @@ window._applyPendingInv=async function(){
    line was bought elsewhere and what the main vendor would have charged. Everything here stays hidden until the backup_vendors SQL has been run. */
 var PV={on:false,rows:[]};
 var PV_REASONS=['Main out of stock','Needed sooner','Better price','Backup vendor'];
+/* [v23.253] ALTERNATE SKUs and "ARRIVES WITH". An alternate is another number for the same raw good (the vendor's own, or a backup vendor's):
+   it resolves to the main SKU everywhere, so stock only ever lives on one part. "Arrives with" joins two parts that come together but are stocked
+   apart: ordering one orders the other, and a typed check-in count is copied across. Neither touches a BOM. Hidden until the SQL has been run. */
+var ALT={on:false,rows:[],links:[]};
+function altUp(s){return String(s==null?'':s).trim().toUpperCase();}
+async function altLoad(){
+  try{var a=await db.from('part_alt_skus').select('*'),l=await db.from('part_links').select('*');
+    if(a.error||l.error){ALT.on=false;ALT.rows=[];ALT.links=[];return;}
+    ALT.on=true;ALT.rows=a.data||[];ALT.links=l.data||[];
+  }catch(e){ALT.on=false;ALT.rows=[];ALT.links=[];console.warn('[TGK] alternate SKUs:',e&&e.message);}
+  try{buildLookupMaps();}catch(e){}
+}
+// every alternate number -> its part: the ones entered here, then backup vendors' part numbers. A number that is a real SKU, or that points at two parts, is left alone.
+function altPairs(){
+  var real={},byId={},out={},bad={};
+  (S.parts||[]).forEach(function(p){byId[String(p.id)]=p;if(p.pn)real[altUp(p.pn)]=1;if(p.new_sku)real[altUp(p.new_sku)]=1;});
+  (S.assemblies||[]).forEach(function(a){if(a.pn)real[altUp(a.pn)]=1;if(a.new_sku)real[altUp(a.new_sku)]=1;});
+  var add=function(sku,pid){var k=altUp(sku),p=byId[String(pid)];if(!k||!p||real[k])return;if(out[k]&&out[k]!==p)bad[k]=1;else out[k]=p;};
+  (ALT.rows||[]).forEach(function(r){add(r.alt_sku,r.part_id);});
+  var mine=Object.assign({},out);
+  ((typeof PV!=='undefined'&&PV.rows)||[]).forEach(function(r){if(!mine[altUp(r.vendor_pn)])add(r.vendor_pn,r.part_id);});
+  Object.keys(bad).forEach(function(k){if(!mine[k])delete out[k];});
+  return out;
+}
+function altMain(sku){var k=altUp(sku);if(!k)return null;var x=partByPn(String(sku).trim());return (x&&altUp(x.pn)!==k)?x.pn:null;}
+function altList(partId){return (ALT.rows||[]).filter(function(r){return String(r.part_id)===String(partId);});}
+function altPartners(partId){var out=[];(ALT.links||[]).forEach(function(l){var o=String(l.part_id)===String(partId)?l.partner_id:String(l.partner_id)===String(partId)?l.part_id:null;if(o){var p=(S.parts||[]).find(function(x){return String(x.id)===String(o);});if(p)out.push(p);}});return out;}
+function altPartnersOfPn(pn){var p=partByPn(pn);return p?altPartners(p.id):[];}
+// why a number cannot be an alternate of this part (empty string when it can)
+function altRefuse(sku,partId){
+  var k=altUp(sku);if(!k)return 'Type the alternate SKU first';
+  var real=(S.parts||[]).find(function(p){return altUp(p.pn)===k||altUp(p.new_sku)===k;})||(S.assemblies||[]).find(function(a){return altUp(a.pn)===k||altUp(a.new_sku)===k;});
+  if(real)return k+' is already a SKU of its own ('+(real.description||real.pn)+'), so it cannot also be an alternate';
+  var other=(ALT.rows||[]).find(function(r){return altUp(r.alt_sku)===k;});
+  if(other){var op=(S.parts||[]).find(function(p){return String(p.id)===String(other.part_id);});return k+' is already an alternate of '+(op?op.pn:'another part');}
+  return '';
+}
+function altChip(main,sub,onDel){return '<div style="display:flex;align-items:center;gap:10px;padding:7px 10px;background:var(--bg2);border:1px solid var(--border);border-radius:var(--r-md);margin-bottom:5px;flex-wrap:wrap"><span style="font-family:var(--mono);font-weight:700">'+escHtml(main)+'</span><span style="font-size:var(--t-sm);color:var(--text3)">'+escHtml(sub)+'</span>'+(onDel?'<button type="button" onclick="'+onDel+'" title="Remove" style="margin-left:auto;background:none;border:none;color:var(--text3);cursor:pointer;font-size:var(--t-xl);line-height:1;padding:2px 6px">&times;</button>':'')+'</div>';}
+function altBoxHtml(partId){
+  var p=(S.parts||[]).find(function(x){return String(x.id)===String(partId);});if(!p)return '';
+  var lab=function(t){return '<div style="font-size:var(--t-xs);font-weight:700;color:var(--teal);text-transform:uppercase;letter-spacing:.08em;margin-bottom:4px">'+t+'</div>';};
+  var note=function(t){return '<div style="font-size:var(--t-sm);color:var(--text3);margin-bottom:8px">'+t+'</div>';};
+  var mine=altList(p.id),pid="'"+escHtml(String(p.id))+"'";
+  var fromBackup=((typeof PV!=='undefined'&&PV.rows)||[]).filter(function(r){return String(r.part_id)===String(p.id)&&r.vendor_pn&&altMain(r.vendor_pn)===p.pn&&!mine.some(function(m){return altUp(m.alt_sku)===altUp(r.vendor_pn);});});
+  var vendors=[];(S.vendors||[]).forEach(function(v){if(v&&v.name&&vendors.indexOf(v.name)<0)vendors.push(v.name);});vendors.sort();
+  return lab('Alternate SKUs')+note('Anything ordered or checked in under these numbers counts as <b>'+escHtml(p.pn)+'</b>.')
+    +mine.map(function(r){return altChip(r.alt_sku,r.vendor||'Any vendor',"altDel(this.dataset.k,"+pid+")").replace('<button type="button"','<button type="button" data-k="'+escHtml(r.alt_sku)+'"');}).join('')
+    +fromBackup.map(function(r){return altChip(r.vendor_pn,(r.vendor||'')+' (backup vendor part #)','');}).join('')
+    +'<div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 14px"><input id="alt-new" class="form-input" placeholder="Alternate SKU" autocomplete="off" style="flex:1;min-width:150px"><select id="alt-vendor" class="form-input" style="width:180px;max-width:100%"><option value="">Any vendor</option>'+vendors.map(function(v){return '<option>'+escHtml(v)+'</option>';}).join('')+'</select><button type="button" class="btn btn-teal btn-sm" onclick="altAdd('+pid+')">+ Add</button></div>'
+    +lab('Arrives with')+note('Ordering one adds the other to the PO, and a check-in count is copied across. Stock stays separate and BOMs do not change.')
+    +altPartners(p.id).map(function(x){return altChip(x.pn,x.description||'',"altUnlink("+pid+",'"+escHtml(String(x.id))+"')");}).join('')
+    +'<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px"><input id="alt-link" class="form-input" list="alt-parts" placeholder="Part # that comes with it" autocomplete="off" style="flex:1;min-width:150px"><datalist id="alt-parts">'+(S.parts||[]).filter(function(x){return x.id!==p.id;}).map(function(x){return '<option value="'+escHtml(x.pn)+'">'+escHtml((x.description||'').slice(0,60))+'</option>';}).join('')+'</datalist><button type="button" class="btn btn-teal btn-sm" onclick="altLink('+pid+')">+ Link</button></div>';
+}
+function altPartBlockHtml(partId){return ALT.on&&partId?'<div id="alt-box" data-part="'+escHtml(String(partId))+'" style="margin:2px 0 14px;padding:12px;border:1px solid var(--border);border-radius:var(--r-md);background:var(--bg3)">'+altBoxHtml(partId)+'</div>':'';}
+function altRepaint(partId){try{buildLookupMaps();}catch(e){}var el=document.getElementById('alt-box');if(el)el.innerHTML=altBoxHtml(partId);}
+async function altAdd(partId){
+  var inp=document.getElementById('alt-new'),sku=altUp(inp&&inp.value),why=altRefuse(sku,partId);
+  if(why){toast(why,7000);return;}
+  var r=await db.from('part_alt_skus').insert({alt_sku:sku,part_id:partId,vendor:(document.getElementById('alt-vendor')||{}).value||null,created_by:S.currentUserEmail||null}).select().single();
+  if(r.error){toast('Not saved: '+r.error.message,8000);return;}
+  ALT.rows.push(r.data);altRepaint(partId);toast(sku+' saved as an alternate');
+}
+async function altDel(sku,partId){
+  var r=await db.from('part_alt_skus').delete().eq('alt_sku',sku);
+  if(r.error){toast('Not removed: '+r.error.message,8000);return;}
+  ALT.rows=ALT.rows.filter(function(x){return x.alt_sku!==sku;});altRepaint(partId);
+}
+async function altLink(partId){
+  var v=String((document.getElementById('alt-link')||{}).value||'').trim(),o=partByPn(v)||partByPn(v.toUpperCase());
+  if(!o){toast('Pick a part that is in Parts');return;}
+  if(String(o.id)===String(partId)){toast('That is this part');return;}
+  if(altPartners(partId).some(function(x){return x.id===o.id;})){toast('Already linked');return;}
+  var r=await db.from('part_links').insert({part_id:partId,partner_id:o.id,created_by:S.currentUserEmail||null}).select().single();
+  if(r.error){toast('Not saved: '+r.error.message,8000);return;}
+  ALT.links.push(r.data);altRepaint(partId);
+}
+async function altUnlink(partId,otherId){
+  var mine=ALT.links.filter(function(l){return (String(l.part_id)===String(partId)&&String(l.partner_id)===String(otherId))||(String(l.partner_id)===String(partId)&&String(l.part_id)===String(otherId));});
+  for(var i=0;i<mine.length;i++){var r=await db.from('part_links').delete().eq('part_id',mine[i].part_id).eq('partner_id',mine[i].partner_id);if(r.error){toast('Not removed: '+r.error.message,8000);return;}}
+  ALT.links=ALT.links.filter(function(l){return mine.indexOf(l)<0;});altRepaint(partId);
+}
+// after a line is added to a PO: add whatever arrives with it, at the same quantity
+async function altAddPartners(poId,pn,qty){
+  var added=[],list=altPartnersOfPn(pn),po=(S.purchases||[]).find(function(x){return x.id===poId;})||{};
+  for(var i=0;i<list.length;i++){var o=list[i];
+    if((S.poLines[poId]||[]).some(function(l){return ((_canonItem(l.pn)||{}).pn||l.pn)===o.pn;}))continue;
+    var r=await db.from('po_lines').insert({po_id:poId,pn:o.pn,description:o.description||'',qty_ordered:qty,unit_cost:_poPickCost(o,'part',qty,po.vendor),qty_received:0,status:'Pending'}).select().single();
+    if(r.error){toast('Could not add '+o.pn+': '+r.error.message,8000);continue;}
+    S.poLines[poId].push(r.data);added.push(o.pn);
+  }
+  return added;
+}
+// typing a check-in count copies it to the partner's box (unless somebody typed in that box themselves)
+var _altCopying=false;
+function altCopyCount(el){
+  if(_altCopying||!ALT.on||!el||!el.id)return;
+  var targets=[];
+  if(el.id.indexOf('checkin-')===0){
+    var lid=el.id.slice(8),hit=shpFindLine(lid);if(!hit)return;
+    var want=altPartnersOfPn(hit.line.pn).map(function(x){return x.pn;});
+    (S.poLines[hit.po.id]||[]).forEach(function(l){if(want.indexOf((_canonItem(l.pn)||{}).pn)>=0&&poLineRem(l)>0){var t=document.getElementById('checkin-'+l.id);if(t)targets.push(t);}});
+  } else if(el.id.indexOf('shp-q-')===0){
+    var st=shpStore(),ship=st.ships[el.dataset.t];if(!ship)return;
+    var row=ship.rows[+el.id.slice(6)];if(!row)return;
+    var want2=altPartnersOfPn(shpCanon(row.pn)).map(function(x){return altUp(x.pn);});
+    ship.rows.forEach(function(r,i){if(want2.indexOf(shpCanon(r.pn))>=0){var t=document.getElementById('shp-q-'+i);if(t)targets.push(t);}});
+  }
+  if(el.value!=='')el.dataset.typed='1';else delete el.dataset.typed;
+  _altCopying=true;
+  try{targets.forEach(function(t){if(t.dataset.typed)return;t.value=el.value;t.dispatchEvent(new Event('input',{bubbles:true}));});}finally{_altCopying=false;}
+}
+document.addEventListener('input',function(e){altCopyCount(e.target);});
+window.altAdd=altAdd;window.altDel=altDel;window.altLink=altLink;window.altUnlink=altUnlink;
 async function pvLoad(){
   try{var r=await db.from('part_vendors').select('*').order('created_at');
     if(r.error){PV.on=false;PV.rows=[];if(!/part_vendors|does not exist|schema cache/i.test(r.error.message||''))console.warn('[TGK] backup vendors:',r.error.message);return;}
