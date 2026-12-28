@@ -712,7 +712,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.244';
+const TGK_ERP_VERSION = 'v23.245';
 const TGK_ERP_BUILD_DATE = '2026-12-28';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -5989,14 +5989,15 @@ function renderPurchases(){
   }).filter(function(m){return m.hit;});
   let _fuSet=null;
   if(_isFollow)_fuSet=new Set(poFollowList().filter(f=>f.state!=='ok').map(f=>f.p.id));
-  const _inView=function(m){return _isFollow?_fuSet.has(m.p.id):(sf.status?m.p.status===sf.status:true);};
+  const _split=(sf.status==='In Transit'||sf.status==='On Order')?poShipSplit(sf.status):null;   // [v23.246]
+  const _inView=function(m){return _isFollow?_fuSet.has(m.p.id):(_split?!!_split[m.p.id]:(sf.status?m.p.status===sf.status:true));};
   const _inScope=_matches.filter(_inView);                                   // what this chip would show before the "still open" rule
   const _shown=_inScope.filter(function(m){return _closedView?true:(!sf.status&&!_isFollow?_CLOSED_PO.indexOf(m.p.status)<0:true)&&m.open;});
   list=_shown.map(function(m){return m.p;});
   const _hiddenN=_inScope.length-_shown.length;
 
   const _poHint=(q&&_hiddenN>0&&!_closedView&&!_plvOn)?`<div class="t3s" style="margin:-4px 0 10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">Showing only orders that still have units of &ldquo;${escHtml(q)}&rdquo; to check in. <b>${_hiddenN}</b> other order${_hiddenN!==1?'s':''} match${_hiddenN===1?'es':''} but ${_hiddenN!==1?'are':'is'} received, closed, or already checked in for it.${sf.status?'':' <a href="#" onclick="setFilter(\'po\',\'status\',\'Received\');return false">See Received</a>'}</div>`:'';
-  const filteredValue=list.reduce((s,p)=>s+poExtended(p),0);
+  const filteredValue=list.reduce((s,p)=>s+((_split&&_split[p.id]&&_split[p.id].u)?_split[p.id].val:poExtended(p)),0);
   const filteredVendors=new Set(list.map(p=>p.vendor)).size;
   const filterLabel=_isFollow?'Follow-up':(sf.status||'All');
 
@@ -6058,8 +6059,10 @@ function renderPurchases(){
   ${(function(){setRecordNav('purchase order',list.map(function(p){return p.id;}),function(id){return openPODetail(id);});return '';})()}<th title="When to check in with the vendor (2 weeks before expected arrival by default)">Follow-up</th><th>Status &amp; Tracking</th><th></th></tr></thead><tbody>
   ${list.map(p=>{
     const d=poDisplayData(p);
+    const sp=_split&&_split[p.id];
+    if(sp&&sp.part){d.qty=sp.u;d.extended=sp.val;d.desc=sp.n+' of '+sp.of+' items';}
     const isMulti=d.pn==='Multiple';
-    const tracking=S.poTracking[p.id]||[];
+    const tracking=(sp&&sp.part&&sf.status==='On Order')?[]:(S.poTracking[p.id]||[]);
     const isPending=p.status!=='Received'&&p.status!=='Recovered'&&p.status!=='Cancelled';
     const isDraft=p.status==='Draft';
     const trackChips=tracking.slice(0,2).map(t=>`<a href="${trackingUrl(t.carrier||'',t.tracking_number)}" target="_blank" onclick="event.stopPropagation()" style="font-size:var(--t-xs);background:var(--bg4);border:1px solid var(--border);border-radius:var(--r-sm);padding:1px 5px;color:var(--teal);text-decoration:none;cursor:pointer;white-space:nowrap" title="Track ${t.tracking_number}${t.estimated_delivery?' — ETA: '+t.estimated_delivery:t.carrier_status?' — '+t.carrier_status:''}">${t.carrier} ···${t.tracking_number.slice(-6)}${t.estimated_delivery?' (ETA '+t.estimated_delivery.slice(5)+')':''} ↗</a>`).join(' ');
@@ -6074,7 +6077,8 @@ function renderPurchases(){
     <td style="white-space:nowrap">${poFollowCell(p)}</td>
     <td>
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-        ${poStatusBadge(p)}
+        ${poStatusBadge(sp?Object.assign({},p,{status:sf.status}):p)}
+        ${sp&&sp.part?`<span class="t3xs">${sf.status==='In Transit'?sp.other+' more still on order':sp.other+' more in transit'}</span>`:''}${sp&&sp.unlisted?'<span class="t3xs">parts not listed yet</span>':''}
         ${tracking.length?`${trackChips}${moreTrack}`:''}
       </div>
     </td>
@@ -31634,6 +31638,25 @@ function shpLineComing(line,skipTracking){
   Object.keys(byKey).forEach(function(k){var g=byKey[k];if(g.open)openOut+=Math.max(0,g.exp-g.got);});
   var loose=base==null?0:Math.max(0,(Number(line.qty_received)||0)-base-gotAll);
   return Math.min(poLineRem(line),Math.max(0,openOut-loose));
+}
+// [v23.246] In Transit and On Order filters split a part-shipped PO by what is in its open shipments. Display only: the PO and its status are not changed.
+function poShipSplit(view){
+  var out={};
+  (S.purchases||[]).forEach(function(po){
+    if(['Ordered','On Order','In Transit','Partial'].indexOf(po.status)<0)return;
+    var all=shpRecLineList(po),lines=all.filter(function(l){return poLineRem(l)>0;});
+    var listed=all.some(function(l){return !!shpLineChips(l.id,po.id);});
+    if(!lines.length||!listed){   // nothing says which parts are in a shipment, so the order is not split
+      var moving=po.status==='In Transit'||(listed===false&&((S.poTracking||{})[po.id]||[]).length>0);
+      if((moving?'In Transit':'On Order')===view)out[po.id]={unlisted:moving};
+      return;
+    }
+    var here={n:0,u:0,val:0},other=0;
+    lines.forEach(function(l){var c=shpLineComing(l),q=view==='In Transit'?c:poLineRem(l)-c;other+=poLineRem(l)-q;
+      if(q>0){here.n++;here.u+=q;here.val+=q*(Number(l.unit_cost)||0);}});
+    if(here.u>0)out[po.id]={part:other>0,n:here.n,of:all.length,u:here.u,val:here.val,other:other};
+  });
+  return out;
 }
 // this PO's hand-recorded rows inside one tracking number
 function shpRecRows(poId,tracking){
