@@ -712,7 +712,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.259';
+const TGK_ERP_VERSION = 'v23.260';
 const TGK_ERP_BUILD_DATE = '2026-12-28';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -2126,7 +2126,7 @@ function setupRealtime(){
           var _isBackfill=p.new.source==='Shopify History'||(p.new.sale_date&&p.new.sale_date<daysAgo(3));
           if(!_isBackfill){
           showOrderAlert(p.new.order_number||'',p.new.pn||'');
-          pushActivity({icon:'<span class="ic ic-cart"></span>',type:'order',text:'New order #'+(p.new.order_number||''),sub:dispSku(p.new.pn)+(p.new.qty>1?' ×'+p.new.qty:'')+(p.new.customer_name?' — '+p.new.customer_name:''),ts:p.new.sale_date||new Date().toISOString(),cls:'var(--teal)'});
+          pushActivity({icon:'<span class="ic ic-cart"></span>',type:'order',text:'New order #'+String(p.new.order_number||'').replace(/^#+/,''),sub:dispSku(p.new.pn)+(p.new.qty>1?' ×'+p.new.qty:'')+(p.new.customer_name?' — '+p.new.customer_name:''),ts:p.new.sale_date||new Date().toISOString(),cls:'var(--teal)'});
           if(p.new.fulfillment_status==='On Hold')notifyHoldAlert(p.new);
           }
         }
@@ -2813,7 +2813,7 @@ function showOrderAlert(orderNum, pn){
     const rec=buf[key]; delete buf[key];
     if(!rec)return;
     const label=rec.items>1?(rec.items+' items'):rec.first;
-    toast('<span class="ic ic-cart"></span>New order #'+orderNum+' \u2014 '+label, 7000,
+    toast('<span class="ic ic-cart"></span>New order #'+String(orderNum).replace(/^#+/,'')+' \u2014 '+label, 7000,
           function(){goToOrder(orderNum);});
     if(S.view!=='sales'){
       const b=$('sales-badge');
@@ -6948,8 +6948,8 @@ function openPendingBoxModal(){
       +'<button onclick="document.getElementById(\'pbox-ov\').remove()" style="background:none;border:none;font-size:var(--t-2xl);cursor:pointer;color:var(--text3);line-height:1.25">\u00d7</button>'
     +'</div>'
     +'<div style="overflow-y:auto;flex:1">'+rows+'</div>'
-    +'<div style="padding:10px 16px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;flex-shrink:0">'
-      +'<div style="display:flex;gap:6px">'
+    +'<div style="padding:10px 16px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;flex-shrink:0">'
+      +'<div style="display:flex;gap:6px;flex-wrap:wrap">'
       +'<button class="btn btn-sm btn-teal" onclick="openBulkBoxMatch()" title="Checks ShipStation\'s recorded box dimensions against each order and pre-sorts them — nothing is deducted without you confirming">&#128269; Auto-Match All</button>'
       +'<button class="btn btn-sm" style="color:var(--text3)" onclick="skipAllPendingBoxes()">Skip All — no boxes needed</button>'
       +'</div>'
@@ -15468,7 +15468,7 @@ async function voidSweep(): Promise&lt;any&gt; {
 // [v23.77 #1] Who may call this function's ACTIONS (webhooks are separate and never gated). Mode comes from
 // the EDGE_AUTH_MODE secret: 'log' (default - allow, but record every call without an ERP login in error_log
 // so you can see which tool still needs updating), 'enforce' (refuse them), 'off'.
-const EDGE_BUILD = 'v23.121'
+const EDGE_BUILD = 'v23.260'
 const _gateLogged: Record&lt;string, number&gt; = {}
 async function authGate(req: Request, fn: string, action: string): Promise&lt;Response | null&gt; {
   const mode = (Deno.env.get('EDGE_AUTH_MODE') || 'log').toLowerCase()
@@ -15768,12 +15768,24 @@ async function hdApplyOne(n: string, mode: string, split = false): Promise&lt;an
   }
   return { order: bare, result: changed ? (mode === 'release' ? 'released' : 'held') : 'already', records: recs.length, changed, already, tag }
 }
-async function holdDeskApply(orders: string[], mode: string, split = false): Promise&lt;any&gt; {
+// [v23.260] An automatic hold never overrides a person's release. An ERP tab left open on old code does not read the saved choices, so the check lives here:
+// without the manual flag, an order whose saved choice is "released" or "split" is left alone. If the choices cannot be read, nothing is held automatically.
+async function hdReleasedByChoice(): Promise&lt;Set&lt;string&gt;&gt; {
+  const { data, error } = await db.from('settings').select('value').eq('key', 'hold_desk_decisions').maybeSingle()
+  if (error) throw new Error('saved Hold Desk choices could not be read, so nothing was held')
+  let v: any = data?.value || {}
+  if (typeof v === 'string') { try { v = JSON.parse(v) } catch (_e) { throw new Error('saved Hold Desk choices could not be read, so nothing was held') } }
+  return new Set(Object.keys(v || {}).filter((k) =&gt; ['released', 'split'].includes(String(v[k]?.action || ''))).map((k) =&gt; stripHash(k).trim()))
+}
+async function holdDeskApply(orders: string[], mode: string, split = false, manual = false): Promise&lt;any&gt; {
   if (!Deno.env.get('SS_KEY')) return { error: 'SS_KEY or SS_SECRET not set' }
   const list = [...new Set(orders.map((x) =&gt; stripHash(String(x || '')).trim()).filter(Boolean))].slice(0, 10)
   const results: any[] = []
   for (const n of list) {
-    try { results.push(await hdApplyOne(n, mode, split)) }
+    try {
+      if (mode === 'hold' &amp;&amp; !manual &amp;&amp; (await hdReleasedByChoice()).has(n)) { results.push({ order: n, result: 'skipped', why: 'released on the Hold Desk: it is only held again when someone holds it by hand (reload the ERP if this was you)' }); continue }
+      results.push(await hdApplyOne(n, mode, split))
+    }
     catch (e) {
       const m = String((e as any)?.message || e)
       results.push({ order: n, result: m === 'busy' ? 'busy' : 'error', why: m === 'busy' ? 'ShipStation is busy: try again in a moment' : m })
@@ -15972,7 +15984,7 @@ async function handleRequest(req: Request): Promise&lt;Response&gt; {
   }
   if (body.action === 'hold_desk_apply') {
     const _m = body.mode === 'hold' ? 'hold' : 'release'
-    const _r = await holdDeskApply(Array.isArray(body.orders) ? body.orders : [], _m, body.split === true)
+    const _r = await holdDeskApply(Array.isArray(body.orders) ? body.orders : [], _m, body.split === true, body.manual === true)
     return json(_r, _r.error ? 502 : 200)
   }
   if (body.action === 'hold_sync') return await holdSyncCore()
@@ -36204,7 +36216,7 @@ window.renderDataGapsPanel=renderDataGapsPanel;window.dataGapRows=dataGapRows;
 // version ships, so a missed redeploy shows up instead of hiding.
 // ===================================================================================================
 var EDGE_EXPECTED_BUILD='v23.79';
-var EDGE_EXPECTED={'shopify-orders':'v23.88','shipstation-ship':'v23.121','ops-cron':'v1.5','flagged-orders':'v1.1','customs-sync':'v1.0','customs-fill':'v1.6','po-email':'v1.3','shopify-prices':'v1.0'}; // per function: each is redeployed only when it changes
+var EDGE_EXPECTED={'shopify-orders':'v23.88','shipstation-ship':'v23.260','ops-cron':'v1.5','flagged-orders':'v1.1','customs-sync':'v1.0','customs-fill':'v1.6','po-email':'v1.3','shopify-prices':'v1.0'}; // per function: each is redeployed only when it changes
 async function checkEdgeVersions(){
   S._edgeVers={checking:true};render();
   var out={};
@@ -36223,7 +36235,7 @@ function renderEdgeVersionPanel(){
   if(!v){setTimeout(checkEdgeVersions,0);v={checking:true};S._edgeVers=v;}
   var row=function(fn){var x=v[fn];if(!x)return '<span class="t3xs" style="color:var(--text3)">checking...</span>';
     var ok=x.build===(EDGE_EXPECTED[fn]||EDGE_EXPECTED_BUILD);
-    return '<span style="font-weight:700;color:'+(ok?'var(--green)':'var(--orange)')+'">'+(x.build||'?')+'</span> '+(ok?'up to date':'<span class="t3xs" style="color:var(--orange)">'+escHtml(x.note||'')+(fn==='ops-cron'?' - see Background Jobs > Setup':((fn==='customs-sync'||fn==='customs-fill')?' - see Customs / HS Codes > Setup':' - redeploy (copy below, or push to GitHub)'))+'</span>');};
+    return '<span style="font-weight:700;color:'+(ok?'var(--green)':'var(--orange)')+'">'+(x.build||'?')+'</span> '+(ok?'up to date':'<span class="t3xs" style="color:var(--orange)">'+escHtml(x.note||'')+(fn==='ops-cron'?' - see Background Jobs > Setup':((fn==='customs-sync'||fn==='customs-fill')?' - see Customs / HS Codes > Setup':' - redeploy (copy it from Setup Guide below)'))+'</span>');};
   return '<div class="panel" style="padding:10px 14px;margin-bottom:12px;font-size:var(--t-sm)"><b>Deployed server functions</b> <span class="t3xs" style="color:var(--text3)">shopify-orders '+EDGE_EXPECTED['shopify-orders']+' &middot; shipstation-ship '+EDGE_EXPECTED['shipstation-ship']+' &middot; ops-cron '+EDGE_EXPECTED['ops-cron']+' &middot; customs-sync '+EDGE_EXPECTED['customs-sync']+' &middot; customs-fill '+EDGE_EXPECTED['customs-fill']+' &middot; flagged-orders '+EDGE_EXPECTED['flagged-orders']+'</span>'
     +' <button class="btn btn-sm" style="margin-left:8px" onclick="checkEdgeVersions()">Check again</button>'
     +'<div style="margin-top:6px;display:flex;gap:24px;flex-wrap:wrap"><span>shopify-orders: '+row('shopify-orders')+'</span><span>shipstation-ship: '+row('shipstation-ship')+'</span><span>ops-cron: '+row('ops-cron')+'</span><span>customs-sync: '+row('customs-sync')+'</span><span>customs-fill: '+row('customs-fill')+'</span><span>flagged-orders: '+row('flagged-orders')+'</span></div></div>';
@@ -44452,7 +44464,7 @@ function renderCartPanel(){
   function recalcTotal(){
     var gt=0;
     S.poCart.forEach(function(c){
-      var uc=c.unitCost!=null?c.unitCost:0;
+      var uc=c.unitCost!=null?c.unitCost:(pm[c.pn]?costForQty(pm[c.pn],c.qty):0);   // [v23.260] same price as the line shows
       gt+=c.qty*uc;
     });
     Object.values(S.poCartShipping||{}).forEach(function(s){gt+=parseFloat(s)||0;});
@@ -46185,7 +46197,7 @@ function slHtml(){
  if(st.err)return head+'<div style="padding:30px 20px;color:var(--red)">'+escHtml(st.err)+'</div>';
  var chips=[['to_bill','To bill ('+toBill.length+')'],['invoiced','Invoiced'],['all','All']].map(function(c){return '<span class="dl-chip'+(st.status===c[0]?' on':'')+'" onclick="slStatus(\''+c[0]+'\')">'+c[1]+'</span>';}).join('');
  return head+'<div style="padding:12px 20px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;border-bottom:1px solid var(--border)">'+chips+'<span class="t2s" style="margin-left:6px">'+(toBill.length?'<b>'+toBill.length+'</b> to bill &middot; <b>'+slMoney(sum)+'</b>':'All billed')+'</span>'
-  +'<span style="margin-left:auto;display:flex;gap:8px"><input class="form-input" style="width:230px" placeholder="Search dealer, order, PO or invoice #" value="'+escHtml(st.q||'')+'" oninput="slSearch(this.value)"><button class="btn btn-sm" onclick="slCsv()">Export CSV</button></span></div>'
+  +'<span style="margin-left:auto;display:flex;gap:8px;flex:0 1 auto;max-width:100%;min-width:0"><input class="form-input" style="width:230px;flex:0 1 230px;min-width:0" placeholder="Search dealer, order, PO or invoice #" value="'+escHtml(st.q||'')+'" oninput="slSearch(this.value)"><button class="btn btn-sm" onclick="slCsv()">Export CSV</button></span></div>'
   +'<div style="overflow:auto;padding:0 20px 16px"><table style="width:100%;table-layout:fixed"><colgroup><col style="width:9%"><col style="width:16%"><col style="width:8%"><col style="width:10%"><col style="width:7%"><col style="width:10%"><col style="width:5%"><col style="width:12%"><col style="width:23%"></colgroup><thead><tr><th style="text-align:left">Printed</th><th style="text-align:left">Dealer</th><th style="text-align:left">Order</th><th style="text-align:left">PO</th><th style="text-align:left">Terms</th><th style="text-align:right">Order total</th><th style="width:44px">Prints</th><th style="text-align:left">Status</th><th></th></tr></thead><tbody id="sl-list">'+slListHtml()+'</tbody></table></div>';
 }
 function slStatus(k){if(!S._sl)return;S._sl.status=k;S._sl.editing=null;slRedraw();}
@@ -51309,6 +51321,14 @@ html body table[data-tid="sales"] td:nth-child(10){grid-area:ac;display:flex!imp
  html body .content .check-row:has(>#pot-carrier){flex-wrap:wrap!important;gap:6px}
  html body .content .check-row:has(>#pot-carrier)>*{flex:1 1 40%!important;width:auto!important;max-width:none!important;min-width:0!important}
  html body .m-ovl label span{min-width:0;overflow-wrap:anywhere}
+ /* [v23.260] messages show under the header, clear of Save and Cancel; amounts stay on one line; the tick box sits inside its card */
+ html body #toast{top:80px;bottom:auto;width:max-content;max-width:92vw}
+ html body .content .kpi-grid:not(.dsh-kpis):is(:has(>:nth-child(5)),:has(>:nth-child(3):last-child)) .kpi-value{font-size:15px!important;letter-spacing:-.04em;overflow-wrap:normal}
+ html body .content table.m-cards>tbody>tr>td:has(>input.sales-row-cb){left:5px!important}
+ html body #sl-ov{padding:8px!important}
+ html body .rs .rs-ft{bottom:-66px}
+ html body .rs-hero .rs-ttl{flex-basis:100%}html body .rs-hero .rs-hr{gap:12px;justify-content:space-between}html body .rs-hero .rs-stat span{letter-spacing:.03em}
+ html body #modal-box [id^="m-pb-row-"]{flex-wrap:wrap}
  /* popups: never wider than the phone, Save and Cancel stay in reach, chat bubble gets out of the way */
  html body .modal{overflow-x:hidden!important;max-height:92vh}
  html body .modal .modal-footer{position:sticky;bottom:-16px;background:var(--bg2,#fff);z-index:3;margin-left:-16px;margin-right:-16px;margin-bottom:-16px;padding:10px 16px 14px;border-top:1px solid var(--border)}
