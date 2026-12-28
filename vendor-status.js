@@ -1,5 +1,5 @@
 /* Drop-ship queue add-on: shows Shopify's outside vendor and status (Printful, Collective).
-   Changes only what is on screen. Writes nothing. */
+   Also moves an Open line to Ordered once the supplier has accepted it or is working on it. */
 (() => {
   const URL_ = 'https://piamamighqiielfztgic.supabase.co'
   const KEY = 'sb_publishable_JHTuiKlkCD_EHoyDtWtKsQ_gyQ6kgfJ'
@@ -8,7 +8,7 @@
 
   const token = () => { try { return JSON.parse(localStorage.getItem('sb-piamamighqiielfztgic-auth-token'))?.access_token } catch { return null } }
   const call = async (path, opts = {}) => {
-    const r = await fetch(URL_ + path, { ...opts, headers: { apikey: KEY, Authorization: 'Bearer ' + token(), 'Content-Type': 'application/json' } })
+    const r = await fetch(URL_ + path, { ...opts, headers: { apikey: KEY, Authorization: 'Bearer ' + token(), 'Content-Type': 'application/json', ...(opts.prefer ? { Prefer: opts.prefer } : {}) } })
     if (!r.ok) throw new Error(path.split('?')[0] + ' ' + r.status)
     return r.json()
   }
@@ -23,15 +23,35 @@
         const td = tr.children
         if (td.length < heads.length) continue
         const order = (td[col('ORDER')].textContent.match(/#\d+/) || [])[0]
-        if (order) out.push({ tr, order, sku: td[col('SKU')].textContent.trim().toUpperCase(), vendor: td[col('VENDOR')], status: td[col('STATUS')] })
+        if (order) out.push({ tr, order, sku: td[col('SKU')].textContent.trim().toUpperCase(), pn: td[col('SKU')].textContent.trim(), vendor: td[col('VENDOR')], status: td[col('STATUS')] })
       }
     }
     return out
   }
 
+  const partFor = row => (cache.get(row.order)?.parts || []).find(p =>
+    (p.outside || /printful|collective/i.test(p.vendor)) && p.skus.some(s => s.trim().toUpperCase() === row.sku))
+
+  // Only ever Open -> Ordered. Shipped, On Hold and rejected lines are left alone.
+  const tried = new Set()
+  async function markOrdered(rows) {
+    let moved = 0
+    for (const row of rows) {
+      const id = row.order + '|' + row.pn
+      if (tried.has(id) || !['Accepted', 'In progress'].includes(partFor(row)?.status)) continue
+      tried.add(id)
+      try {
+        const q = `order_number=eq.${encodeURIComponent(row.order)}&pn=eq.${encodeURIComponent(row.pn)}&fulfillment_status=eq.Open`
+        const done = await call('/rest/v1/sales?' + q, { method: 'PATCH', prefer: 'return=representation', body: JSON.stringify({ fulfillment_status: 'Ordered' }) })
+        moved += done.length
+      } catch (e) { console.warn('[vendor-status]', e.message) }
+    }
+    // reload the queue so tabs and counts are right
+    if (moved) [...document.querySelectorAll('button')].find(b => /^\W*Refresh$/.test(b.textContent.trim()) && b.offsetParent)?.click()
+  }
+
   function paint(row) {
-    const part = (cache.get(row.order)?.parts || []).find(p =>
-      (p.outside || /printful|collective/i.test(p.vendor)) && p.skus.some(s => s.trim().toUpperCase() === row.sku))
+    const part = partFor(row)
     if (!part || row.status.querySelector('[data-vs]')) return
     const tag = (cell, text, bg, fg) => {
       const el = document.createElement('span')
@@ -69,7 +89,9 @@
         console.warn('[vendor-status]', e.message)
       } finally { busy = false }
     }
-    queueRows().forEach(paint)
+    const now = queueRows()
+    now.forEach(paint)
+    await markOrdered(now)
   }
 
   let timer
