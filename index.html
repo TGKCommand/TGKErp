@@ -712,7 +712,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.261';
+const TGK_ERP_VERSION = 'v23.262';
 const TGK_ERP_BUILD_DATE = '2026-12-28';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -31498,6 +31498,7 @@ var SHP={tab:null,busy:false,msg:'',q:'',draft:{},showDone:false,report:false,tr
 function shpStore(){var v=(S.settings||{}).po_shipments;if(typeof v==='string'){try{v=JSON.parse(v);}catch(e){v=null;}}if(!v||typeof v!=='object')v={};if(!v.ships)v.ships={};return v;}
 async function shpSave(st){
   _shpIdx=null;_shpAll={};
+  Object.keys(st.ships||{}).forEach(function(t){st.ships[t].vendor=shpVendorOf(st.ships[t]);});   // [v23.262] a wrong saved name corrects itself
   var r=await db.from('settings').upsert({key:'po_shipments',value:st},{onConflict:'key'});
   if(r&&r.error){toast('Shipments not saved: '+r.error.message,8000);return false;}
   S.settings=Object.assign({},S.settings,{po_shipments:st});return true;
@@ -31553,6 +31554,19 @@ function shpOpenLines(vendor){
 }
 function shpFindLine(id){var hit=null;Object.keys(S.poLines||{}).some(function(pid){var l=(S.poLines[pid]||[]).find(function(x){return String(x.id)===String(id);});if(l){hit={line:l,po:(S.purchases||[]).find(function(p){return String(p.id)===String(pid);})};return true;}return false;});return hit&&hit.po?hit:null;}
 // Pick the vendor whose open PO lines cover the most parts in the file.
+// [v23.262] Whose shipment it is: the vendor on the POs its lines are tied to. The saved name is used only while nothing in it is tied to a PO yet.
+var _shpVm=null;
+function _shpLineVendors(){
+  if(_shpVm&&_shpVm.src===S.poLines&&_shpVm.po===S.purchases&&Date.now()-_shpVm.at<300)return _shpVm.m;
+  var m={},v={};(S.purchases||[]).forEach(function(p){v[p.id]=String(p.vendor||'');});
+  Object.keys(S.poLines||{}).forEach(function(pid){(S.poLines[pid]||[]).forEach(function(l){m[l.id]=v[pid]||'';});});
+  _shpVm={src:S.poLines,po:S.purchases,at:Date.now(),m:m};return m;
+}
+function shpVendorOf(sx){
+  if(!sx)return '';var m=_shpLineVendors(),c={},best='';
+  (sx.rows||[]).forEach(function(r){var v=r.lineId&&m[r.lineId];if(v){c[v]=(c[v]||0)+1;if(!best||c[v]>c[best])best=v;}});
+  return best||sx.vendor||'';
+}
 function shpGuessVendor(ships){
   var pns={};Object.keys(ships).forEach(function(t){ships[t].rows.forEach(function(r){pns[shpCanon(r.pn)]=1;});});
   var score={};shpOpenLines('').forEach(function(o){if(pns[o.canon]){var v=String(o.po.vendor||'');score[v]=score[v]||{};score[v][o.canon]=1;}});
@@ -31602,7 +31616,7 @@ function shpList(){var st=shpStore();return Object.keys(st.ships).map(function(t
 function shpIndex(){
   var st=shpStore();if(_shpIdx&&_shpIdx.st===st&&_shpIdx.src===S.poLines&&Date.now()-_shpIdx.at<300)return _shpIdx;
   var ix={st:st,src:S.poLines,at:Date.now(),id:new Map(),rows:{}},pools={};
-  Object.keys(st.ships).forEach(function(t){var sx=st.ships[t],v=sx.vendor||'';
+  Object.keys(st.ships).forEach(function(t){var sx=st.ships[t],v=shpVendorOf(sx)||'';
     (sx.rows||[]).forEach(function(r){var id=r.lineId;
       if(!id){pools[v]=pools[v]||shpOpenLines(v);var m=shpMatch(v,r,pools[v]);id=m.line&&m.line.id;}
       if(!id)return;ix.id.set(r,String(id));(ix.rows[id]=ix.rows[id]||[]).push({r:r,s:sx});});});
@@ -31638,7 +31652,7 @@ async function shpUpload(input){
     st.ships[t]=nu;
   });
   // note how much each PO line had received when its row first appeared, so receipts made on the PO page still count toward this shipment's short/over check
-  Object.keys(st.ships).forEach(function(t){var sx=st.ships[t],pl=shpOpenLines(sx.vendor);(sx.rows||[]).forEach(function(r){if(r.base==null){var m=shpMatch(sx.vendor,r,pl);if(m.line)r.base=m.line.qty_received||0;}});});
+  Object.keys(st.ships).forEach(function(t){var sx=st.ships[t],pl=shpOpenLines(shpVendorOf(sx));(sx.rows||[]).forEach(function(r){if(r.base==null){var m=shpMatch(shpVendorOf(sx),r,pl);if(m.line)r.base=m.line.qty_received||0;}});});
   input.value='';
   if(!(await shpSave(st)))return;
   SHP.tab=null;S.poShipView=true;S.activePO=null;render();
@@ -31648,7 +31662,7 @@ async function shpUpload(input){
 // Put each shipment's tracking number on the POs it carries (so the PO list and PO page show it), and mark those POs In Transit, the same as adding tracking by hand.
 async function shpSyncTracking(){
   var want={},st=shpStore();
-  Object.keys(st.ships).forEach(function(t){var s=st.ships[t],pool=shpOpenLines(s.vendor);(s.rows||[]).forEach(function(r){var m=shpMatch(s.vendor,r,pool);if((m.state==='ok'||m.state==='set')&&m.po)want[m.po.id+'|'+t]={po_id:m.po.id,carrier:s.carrier,tracking_number:t,notes:(s.slip?'Packing slip '+s.slip+' ':'')+'(vendor file)'};});});
+  Object.keys(st.ships).forEach(function(t){var s=st.ships[t],pool=shpOpenLines(shpVendorOf(s));(s.rows||[]).forEach(function(r){var m=shpMatch(shpVendorOf(s),r,pool);if((m.state==='ok'||m.state==='set')&&m.po)want[m.po.id+'|'+t]={po_id:m.po.id,carrier:s.carrier,tracking_number:t,notes:(s.slip?'Packing slip '+s.slip+' ':'')+'(vendor file)'};});});
   var keys=Object.keys(want);if(!keys.length)return;
   var ids=[];keys.forEach(function(k){var id=want[k].po_id;if(ids.indexOf(id)<0)ids.push(id);});
   var ex=await db.from('po_tracking').select('po_id,tracking_number').in('po_id',ids);if(ex&&ex.error)return;
@@ -31667,7 +31681,7 @@ function shpLineChips(lineId,poId){   // on a PO line: which shipment and box it
     var now=Date.now();
     if(!SHP._lm||SHP._lm.po!==poId||now-SHP._lm.at>400){
       var map={},st=shpStore(),pools={};
-      Object.keys(st.ships).forEach(function(t){var sx=st.ships[t],v=sx.vendor||'';pools[v]=pools[v]||shpOpenLines(v);
+      Object.keys(st.ships).forEach(function(t){var sx=st.ships[t],v=shpVendorOf(sx)||'';pools[v]=pools[v]||shpOpenLines(v);
         (sx.rows||[]).forEach(function(r){var m=shpMatch(v,r,pools[v]);if(m.line&&m.po&&String(m.po.id)===String(poId))(map[m.line.id]=map[m.line.id]||[]).push({t:t,boxes:r.boxes||[],got:shpGot(r),done:shpShipState(sx)==='done'});});});
       SHP._lm={po:poId,at:now,map:map};
     }
@@ -31713,14 +31727,14 @@ function shpReportHtml(){
       :'<div class="section-empty">Nothing is short or over. A line shows here when its count differs from the vendor file and its shipment is finished.</div>')+'</div>';
 }
 function shpPrint(t){
-  var st=shpStore(),sx=st.ships[t];if(!sx)return;var pool=shpOpenLines(sx.vendor),esc=escHtml,LOGO='';try{LOGO=window._tgkLogo||PRINT_LOGO||'';}catch(e){}
+  var st=shpStore(),sx=st.ships[t];if(!sx)return;var pool=shpOpenLines(shpVendorOf(sx)),esc=escHtml,LOGO='';try{LOGO=window._tgkLogo||PRINT_LOGO||'';}catch(e){}
   var boxes=[],byBox={};(sx.rows||[]).forEach(function(r){var b=(r.boxes&&r.boxes[0])||'';if(!byBox[b]){byBox[b]=[];boxes.push(b);}byBox[b].push(r);});
   boxes.sort(function(a,b){return (parseFloat(a)||0)-(parseFloat(b)||0);});
   var css='body{font-family:Arial,Helvetica,sans-serif;color:#111;margin:0;font-size:11px}.hd{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:2px solid #111;padding-bottom:5px;margin-bottom:6px}.hd h1{margin:0;font-size:17px}.hd img{height:30px;display:block}.lg{display:flex;align-items:center;gap:12px}.meta{display:flex;gap:22px;margin-bottom:6px}.meta b{display:block;font-size:9px;letter-spacing:.1em;text-transform:uppercase;color:#666}table{width:100%;border-collapse:collapse}th{text-align:left;background:#111;color:#fff;font-size:9px;letter-spacing:.08em;text-transform:uppercase;padding:3px 6px;-webkit-print-color-adjust:exact;print-color-adjust:exact}td{border-bottom:1px solid #ccc;padding:3px 6px;line-height:1.25}.bxh td{background:#eee;font-weight:700;font-size:10px;letter-spacing:.06em;-webkit-print-color-adjust:exact;print-color-adjust:exact}.r{text-align:right}.cb{width:11px;height:11px;border:1.5px solid #111;display:inline-block}.ln{display:inline-block;width:70px;border-bottom:1.5px solid #111;height:14px}.ft{margin-top:10px;display:flex;gap:30px;font-size:10px}.ft span{display:inline-block;width:170px;border-bottom:1.5px solid #111;height:16px;vertical-align:bottom}@page{margin:9mm}';
-  var body=boxes.map(function(b){return '<tr class="bxh"><td colspan="7">'+(b?'BOX '+esc(b):'NO BOX NUMBER')+'</td></tr>'+byBox[b].map(function(r){var m=shpMatch(sx.vendor,r,pool),also=(r.boxes||[]).slice(1);
+  var body=boxes.map(function(b){return '<tr class="bxh"><td colspan="7">'+(b?'BOX '+esc(b):'NO BOX NUMBER')+'</td></tr>'+byBox[b].map(function(r){var m=shpMatch(shpVendorOf(sx),r,pool),also=(r.boxes||[]).slice(1);
     return '<tr><td><span class="cb"></span></td><td><b>'+esc(r.pn)+'</b></td><td>'+esc(r.desc||'')+(also.length?' (also box '+esc(also.join(', '))+')':'')+'</td><td>'+esc(m.po?String(m.po.order_date||'').slice(0,10):r.odate)+'</td><td class="r">'+(r.split?'split, '+(r.exp!=null?r.exp:r.inTransit)+' total':(r.exp!=null?r.exp:r.inTransit))+'</td><td class="r">'+(m.line?poLineRem(m.line):(m.state==='pick'?'pick PO':'no PO'))+'</td><td class="r"><span class="ln"></span></td></tr>';}).join('');}).join('');
   _openPrintWindow('<!DOCTYPE html><html><head><meta charset="utf-8"><title>Check-in sheet '+esc(t)+'</title><style>'+css+'</style></head><body><div class="hd"><div class="lg">'+(LOGO?'<img src="'+LOGO+'" alt="TGK Motorsport">':'<b>TGK MOTORSPORT</b>')+'<h1>Receiving check-in sheet</h1></div><div style="text-align:right">Printed '+esc(new Date().toLocaleString())+'</div></div>'
-    +'<div class="meta"><div><b>Tracking</b>'+esc(sx.carrier)+' '+esc(t)+'</div><div><b>Packing slip</b>'+esc(sx.slip||'n/a')+'</div><div><b>Shipped</b>'+esc(sx.date||'')+'</div><div><b>Vendor</b>'+esc(sx.vendor||'')+'</div><div><b>Lines</b>'+(sx.rows||[]).length+'</div></div>'
+    +'<div class="meta"><div><b>Tracking</b>'+esc(sx.carrier)+' '+esc(t)+'</div><div><b>Packing slip</b>'+esc(sx.slip||'n/a')+'</div><div><b>Shipped</b>'+esc(sx.date||'')+'</div><div><b>Vendor</b>'+esc(shpVendorOf(sx)||'')+'</div><div><b>Lines</b>'+(sx.rows||[]).length+'</div></div>'
     +'<table><thead><tr><th style="width:18px"></th><th>Part</th><th>Description</th><th>PO date</th><th class="r">Vendor shipped</th><th class="r">Open on PO</th><th class="r">Counted</th></tr></thead><tbody>'+body+'</tbody></table>'
     +'<div class="ft"><div>Checked in by <span></span></div><div>Date <span></span></div><div>Notes <span style="width:260px"></span></div></div></body></html>');
 }
@@ -31751,11 +31765,17 @@ function shpSearch(v){SHP.q=v;var el=document.getElementById('shp-body');if(el)e
 function shpDraft(el){SHP.draft[el.dataset.d]=el.value;shpCount();}
 function shpClose(){S.poShipView=false;render();}
 function shpTab(t){SHP.tab=t;render();}
-async function shpVendor(v){var st=shpStore();Object.keys(st.ships).forEach(function(t){var s=st.ships[t];if(shpShipState(s)!=='done'){s.vendor=v;(s.rows||[]).forEach(function(r){if(!(r.got>0)&&!r.manual)r.lineId=null;});}});if(await shpSave(st)){render();shpSyncTracking().catch(function(){});}}
+function shpVendor(v){SHP.vf=v;render();}   // [v23.262] a filter only: it used to rewrite the vendor of every open shipment
+async function shpSetVendor(t,v){   // one shipment, for a vendor file that was read as the wrong vendor
+  var st=shpStore(),sx=st.ships[t];if(!sx)return;
+  if((sx.rows||[]).some(function(r){return r.got>0||r.manual;})){toast('This shipment is tied to POs already, so its vendor comes from them',7000);return;}
+  sx.vendor=v;(sx.rows||[]).forEach(function(r){r.lineId=null;delete r.base;});
+  if(await shpSave(st)){SHP.vf='';render();shpSyncTracking().catch(function(){});}
+}
 async function shpPick(k,lineId){   // one file row can sit in several shipments: the pick applies to all of them
   var st=shpStore(),f=lineId?shpFindLine(lineId):null;st.alias=st.alias||{};
   Object.keys(st.ships).forEach(function(t){var sx=st.ships[t];(sx.rows||[]).forEach(function(r){if(r.k!==k)return;
-    var v=sx.vendor||'',jc=shpCanon(r.pn);st.alias[v]=st.alias[v]||{};
+    var v=shpVendorOf(sx)||'',jc=shpCanon(r.pn);st.alias[v]=st.alias[v]||{};
     if(f){r.lineId=lineId;r.base=f.line.qty_received||0;var ec=shpCanon(f.line.pn);if(ec!==jc)st.alias[v][jc]=ec;}   // [v23.145] vendor calls it one thing, the ERP another: remembered for next time
     else{r.lineId=null;delete st.alias[v][jc];}
   });});
@@ -31770,11 +31790,11 @@ async function shpReceive(t,only){   // only = row number for a single-line chec
   if(SHP.busy)return;
   var set=Array.isArray(only)?only:null,one=!set&&only!==undefined&&only!==null&&!isNaN(only);   // [v23.254] a list of rows = one box
   var st=shpStore(),s=st.ships[t];if(!s)return;
-  var pool=shpOpenLines(s.vendor),todo=[],noLine=[],over=[];
+  var pool=shpOpenLines(shpVendorOf(s)),todo=[],noLine=[],over=[];
   (s.rows||[]).forEach(function(r,i){   // read every count box first, before any saving starts
     if((one&&i!==only)||(set&&set.indexOf(i)<0))return;
     var el=document.getElementById('shp-q-'+i),q=el?parseFloat(el.value):0;if(!(q>0))return;
-    var m=shpMatch(s.vendor,r,pool);
+    var m=shpMatch(shpVendorOf(s),r,pool);
     if(!m.line||!m.po){noLine.push(r.pn);return;}
     var open=poLineRem(m.line);if(q>open)over.push(r.pn+' ('+q+' counted, '+open+' open)');
     todo.push({r:r,q:q,line:m.line,po:m.po});
@@ -31819,8 +31839,8 @@ function shpEntryBar(){
 var SHP_CSS='<style>.rs{max-width:1080px;margin:0 auto}.rs a{color:var(--teal);text-decoration:none;cursor:pointer}'
   +'.rs-top{display:flex;gap:10px;align-items:center;margin-bottom:12px;flex-wrap:wrap}.rs-top>b{font-size:var(--t-lg)}.rs-top input[type=search]{flex:1;min-width:200px;height:34px}'
   +'.rs-bar2{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0 8px}.rs-bar2>b{flex:1;font-size:var(--t-md)}'
-  +'.rs-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px;margin-bottom:12px}.rs-card{background:var(--bg2);border:1px solid var(--border2);border-radius:var(--r-lg);padding:12px 16px;text-align:left;cursor:pointer;color:var(--text)}.rs-card.on{border:2px solid var(--teal);padding:11px 15px;background:var(--teal-dim)}'
-  +'.rs-card b{display:block;font-size:var(--t-lg)}.rs-card span{display:block;color:var(--text2);margin-top:3px}.rs-card .rs-num{font-family:var(--mono);font-size:var(--t-sm)}.rs-card .rs-prog{font-weight:600;color:var(--text);margin-top:8px}.rs-bar{height:6px;background:var(--bg4);border-radius:3px;margin-top:6px;overflow:hidden}.rs-bar i{display:block;height:100%;background:var(--teal)}'
+  +'.rs-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:6px;margin-bottom:12px}.rs-card{position:relative;overflow:hidden;min-width:0;background:var(--bg2);border:1px solid var(--border2);border-radius:var(--r);padding:7px 11px 8px;text-align:left;cursor:pointer;color:var(--text);box-shadow:none}.rs-card.on{border-color:var(--teal);box-shadow:inset 0 0 0 1px var(--teal);background:var(--teal-dim)}'
+  +'.rs-c1,.rs-c2{display:flex;align-items:baseline;gap:8px;min-width:0}.rs-c1 b{flex:1;min-width:0;font-size:var(--t-md);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rs-c1 i{font-style:normal;font-family:var(--mono);font-size:var(--t-sm);font-weight:700;color:var(--text2)}.rs-c1 i.ok{color:var(--green)}.rs-c2{margin-top:2px;color:var(--text2)}.rs-c2 span{flex:1;min-width:0;font-family:var(--mono);font-size:var(--t-xs);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rs-c2 em{font-style:normal;font-size:var(--t-xs);white-space:nowrap}.rs-card .rs-bar{position:absolute;left:0;right:0;bottom:0;height:3px;background:transparent}.rs-bar i{display:block;height:100%;background:var(--teal)}'
   +'.rs-hd{background:var(--bg2);border:1px solid var(--border);border-radius:var(--r-lg);padding:14px 16px;margin-bottom:12px}.rs-hdt{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.rs-track{flex:1;min-width:220px;font-size:var(--t-lg);font-weight:700;overflow-wrap:anywhere}'
   +'.rs-facts{display:flex;flex-wrap:wrap;gap:8px 36px;margin:12px 0 0}.rs-facts dt{font-size:var(--t-xs);font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--text3)}.rs-facts dd{margin:2px 0 0;font-size:var(--t-md);color:var(--text)}'
   +'.rs-more{position:relative}.rs-more>summary{list-style:none}.rs-more>summary::-webkit-details-marker{display:none}.rs-more>div{position:absolute;right:0;top:110%;z-index:20;background:var(--bg2);border:1px solid var(--border2);border-radius:var(--r);padding:6px;display:flex;flex-direction:column;gap:6px;min-width:150px;box-shadow:0 8px 24px rgba(0,0,0,.14)}'
@@ -31832,7 +31852,7 @@ var SHP_CSS='<style>.rs{max-width:1080px;margin:0 auto}.rs a{color:var(--teal);t
   +'.rs-warn{grid-column:1/-1;display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:var(--t-sm);color:var(--orange)}'
   +'.rs-pair{box-shadow:inset 4px 0 0 var(--teal)}.rs-tl{font-size:var(--t-xs);color:var(--teal);padding:6px 16px 0;border-top:1px solid var(--border);box-shadow:inset 4px 0 0 var(--teal)}.rs-tl+.rs-r{border-top:0;padding-top:4px}'
   +'.rs-ft{position:sticky;bottom:0;z-index:15;background:#23282c;color:#fff;border-radius:var(--r-lg);padding:10px 16px;display:flex;gap:12px;align-items:center}.rs-ft span{flex:1;font-size:var(--t-sm)}'
-  +'@media(max-width:700px){.rs-top>b{width:100%;order:-1}.rs-cards{grid-template-columns:1fr;gap:8px}.rs-bar2>b{flex-basis:100%}.rs-track{flex-basis:100%}.rs-facts{gap:8px 20px}'
+  +'@media(max-width:700px){.rs-top>b{width:100%;order:-1}.rs-cards{grid-template-columns:1fr;gap:6px}.rs-bar2>b{flex-basis:100%}.rs-track{flex-basis:100%}.rs-facts{gap:8px 20px}'
   +'.rs-r{grid-template-columns:minmax(0,1fr) 46px;grid-template-areas:"i i" "o o" "s k";row-gap:6px}.rs-o{text-align:left}.rs-al{display:block;margin:2px 0 0;width:max-content}.rs-done{grid-area:3/1/4/3;text-align:left}.rs-ft{margin-right:62px}.rs-ft span{display:none}.rs-ft .btn{flex:1}}</style>';
 function renderPOShipments(){
   var list=shpList();
@@ -31844,7 +31864,7 @@ function renderPOShipments(){
   var head=SHP_CSS+'<style>.rs-hero{background:#2c3237;color:#E8EDF0;border-radius:var(--r-lg);border-bottom:3px solid var(--teal);padding:16px 20px 18px;margin-bottom:16px}.rs-back{background:none;border:0;color:#aeb8bf;cursor:pointer;padding:0;font-size:var(--t-sm)}.rs-hr{display:flex;gap:24px;align-items:flex-end;flex-wrap:wrap;margin-top:8px}.rs-hero h2{margin:0;font-size:28px;line-height:1.15;color:#fff}.rs-hero p{margin:4px 0 0;font-size:var(--t-md);color:#c5ced4}.rs-ttl{flex:1;min-width:260px}.rs-stat b{display:block;font-family:var(--mono);font-size:24px;color:#fff;line-height:1.1}.rs-stat span{font-size:var(--t-xs);letter-spacing:.08em;text-transform:uppercase;color:#aeb8bf}.rs-hs{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap}.rs-hs input{flex:1;min-width:200px;height:42px;font-size:var(--t-md)}.rs-hs .btn{height:42px;display:flex;align-items:center}@media(max-width:700px){.rs-hero h2{font-size:22px}.rs-hero p{display:none}}</style>'
     +'<div class="rs"><div class="rs-hero"><button type="button" class="rs-back" onclick="shpClose()">&larr; Purchase orders</button><div class="rs-hr"><div class="rs-ttl"><h2>Receive a shipment</h2><p>Scan the tracking number on the box, or pick a shipment below. Then count each box and check it in.</p></div>'
     +_stat(_open.length,'open shipments')+_stat(_units,'units to check in')+_stat(_short,'short / over')+'</div>'
-    +'<div class="rs-hs">'+(list.length?'<input id="shp-search" type="search" class="form-input" placeholder="Scan or search tracking, slip or part" value="'+escHtml(SHP.q||'')+'" oninput="shpSearch(this.value)" onkeydown="if(event.key===\'Enter\')this.select()" autocomplete="off">':'<span style="flex:1"></span>')
+    +'<div class="rs-hs">'+(list.length?'<input id="shp-search" type="search" class="form-input" placeholder="Scan or search tracking, vendor, slip or part" value="'+escHtml(SHP.q||'')+'" oninput="shpSearch(this.value)" onkeydown="if(event.key===\'Enter\')this.select()" autocomplete="off">':'<span style="flex:1"></span>')
     +'<label class="btn" style="cursor:pointer;margin:0">Upload vendor file<input type="file" accept=".csv,text/csv" style="display:none" onchange="shpUpload(this)"></label></div></div>';
   if(!list.length)return head+'<div class="panel section-empty">No shipments yet. Upload the vendor\'s in-transit file (CSV) and each tracking number becomes a shipment here, with its lines matched to your open POs.</div></div>';
   return head+'<div id="shp-body">'+shpBodyHtml()+'</div></div>';
@@ -31853,15 +31873,17 @@ function shpBodyHtml(){
   var list=shpList(),vendors=[];(S.purchases||[]).forEach(function(p){var v=String(p.vendor||'');if(v&&vendors.indexOf(v)<0&&p.status!=='Draft'&&p.status!=='Cancelled'&&p.status!=='Received')vendors.push(v);});vendors.sort();
   // [v23.144] search: a tracking number (typed, pasted or scanned), a packing slip, or a part
   var q=shpNorm(SHP.q),ql=String(SHP.q||'').trim().toLowerCase();
-  var shipHit=function(s){var t=shpNorm(s.tracking);return !q||t.indexOf(q)>=0||(q.length>=8&&q.indexOf(t)>=0)||shpNorm(s.slip).indexOf(q)>=0;};
+  var shipHit=function(s){var t=shpNorm(s.tracking);return !q||t.indexOf(q)>=0||(q.length>=8&&q.indexOf(t)>=0)||shpNorm(s.slip).indexOf(q)>=0||(q.length>=3&&shpNorm(shpVendorOf(s)).indexOf(q)>=0);};
   var rowHit=function(r){return shpNorm(r.pn).indexOf(q)>=0||shpNorm(shpCanon(r.pn)).indexOf(q)>=0||String(r.desc||'').toLowerCase().indexOf(ql)>=0;};
   var vis=q?list.filter(function(s){return shipHit(s)||(s.rows||[]).some(rowHit);}):list;
   var isOpen=function(s){return shpShipState(s)!=='done';},doneN=list.length-list.filter(isOpen).length;
+  var tally={};vis.forEach(function(s){if(q||SHP.showDone||isOpen(s)){var v=shpVendorOf(s)||'No vendor';tally[v]=(tally[v]||0)+1;}});if(SHP.vf&&!tally[SHP.vf])SHP.vf='';
+  if(SHP.vf)vis=vis.filter(function(s){return (shpVendorOf(s)||'No vendor')===SHP.vf;});
   if(!q&&!SHP.showDone)vis=vis.filter(isOpen);   // [v23.145] finished shipments drop off unless asked or searched for
   var cur=vis.find(function(s){return s.tracking===SHP.tab;})||vis.find(isOpen)||vis[0];
-  var vendor=(cur&&cur.vendor)||(list[0]&&list[0].vendor)||'',issues=shpIssues().length;
+  var vendor=(cur&&shpVendorOf(cur))||(list[0]&&list[0].vendor)||'',issues=shpIssues().length;
   var side='<div class="rs-bar2"><b>'+(SHP.report?'Short / over':(SHP.showDone?'All shipments':'Open shipments'))+'</b>'
-    +(vendors.length>1?'<select class="form-input" style="width:auto;padding:5px 10px" onchange="shpVendor(this.value)" title="Whose POs these shipments are matched against"><option value="">Any vendor</option>'+vendors.map(function(v){return '<option value="'+escHtml(v)+'"'+(v===vendor?' selected':'')+'>'+escHtml(v)+'</option>';}).join('')+'</select>':'')
+    +(!SHP.report&&(Object.keys(tally).length>1||SHP.vf)?'<select class="form-input" style="width:auto;max-width:100%;padding:5px 10px" aria-label="Show one vendor" onchange="shpVendor(this.value)"><option value="">All vendors</option>'+Object.keys(tally).sort().map(function(v){return '<option value="'+escHtml(v)+'"'+(v===SHP.vf?' selected':'')+'>'+escHtml(v)+' ('+tally[v]+')</option>';}).join('')+'</select>':'')
     +(issues||SHP.report?'<button type="button" class="btn btn-sm"'+(SHP.report?'':' style="color:var(--red)"')+' onclick="SHP.report=!SHP.report;render()">'+(SHP.report?'Back to shipments':'Short / over ('+issues+')')+'</button>':'')
     +(doneN&&!SHP.report?'<button type="button" class="btn btn-sm" onclick="SHP.showDone=!SHP.showDone;render()">'+(SHP.showDone?'Hide done':'Show done ('+doneN+')')+'</button>':'')+'</div>';
   if(SHP.report)return side+shpReportHtml();
@@ -31870,9 +31892,10 @@ function shpBodyHtml(){
   var longDate=function(d){var m=String(d||'').match(/^\d{4}-(\d\d)-(\d\d)/);return m?['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][+m[1]-1]+' '+(+m[2]):'';};
   var cards=side+'<div class="rs-cards">'+vis.map(function(s){
     var rows=s.rows||[],n=rows.filter(function(r){return shpGot(r)>=(r.split?1:(r.inTransit||1));}).length,st=shpStatusOf(s),fin=shpShipState(s)==='done';
-    var t=String(s.tracking),title=[s.carrier,longDate(s.date)].filter(Boolean).join(' \u00b7 ')||'Shipment';
-    return '<button type="button" class="rs-card'+(s.tracking===cur.tracking?' on':'')+'" data-t="'+escHtml(t)+'" onclick="shpTab(this.dataset.t)"><b>'+escHtml(title)+'</b><span class="rs-num">'+escHtml(t)+'</span><span class="rs-prog">'+(fin?'Checked in':n+' of '+rows.length+' part'+(rows.length===1?'':'s')+' checked in')+(!fin&&st.delivered?' &middot; delivered':(!fin&&st.eta?' &middot; ETA '+escHtml(longDate(st.eta)):''))+'</span><div class="rs-bar"><i style="width:'+(fin?100:(rows.length?Math.round(n*100/rows.length):0))+'%"></i></div></button>';}).join('')+'</div>';
-  var pool=shpOpenLines(cur.vendor||'');vendor=cur.vendor||'';
+    var t=String(s.tracking),v=shpVendorOf(s)||'No vendor',when=fin?'':(st.delivered?'delivered':(st.eta?'ETA '+longDate(st.eta):longDate(s.date)));
+    return '<button type="button" class="rs-card'+(s.tracking===cur.tracking?' on':'')+'" data-t="'+escHtml(t)+'" onclick="shpTab(this.dataset.t)" title="'+escHtml(v+' \u00b7 '+(s.carrier||'')+' '+t+' \u00b7 '+n+' of '+rows.length+' parts checked in')+'"><span class="rs-c1"><b>'+escHtml(v)+'</b><i class="'+(fin?'ok':'')+'">'+(fin?'&#10003;':n+'/'+rows.length)+'</i></span>'
+      +'<span class="rs-c2"><span>'+escHtml(t)+'</span><em>'+escHtml([s.carrier,when].filter(Boolean).join(' \u00b7 '))+'</em></span>'+(!fin&&n?'<span class="rs-bar"><i style="width:'+Math.round(n*100/rows.length)+'%"></i></span>':'')+'</button>';}).join('')+'</div>';
+  var pool=shpOpenLines(shpVendorOf(cur)||'');vendor=shpVendorOf(cur)||'';
   var onlyRows=q&&!shipHit(cur),boxes=[],byBox={};
   (cur.rows||[]).forEach(function(r,i){if(onlyRows&&!rowHit(r))return;var b=(r.boxes&&r.boxes[0])||'';if(!byBox[b]){byBox[b]=[];boxes.push(b);}
     var m=shpMatch(vendor,r,pool),pn=m.line?shpCanon(m.line.pn):shpCanon(r.pn);byBox[b].push({r:r,i:i,m:m,pn:pn});});
@@ -31925,8 +31948,9 @@ function shpBodyHtml(){
     +'<button type="button" class="btn btn-sm" data-t="'+t+'" onclick="shpPrint(this.dataset.t)" title="Print a sheet to count against, box by box">Print sheet</button>'
     +'<details class="rs-more"><summary class="btn btn-sm" title="Finish or remove this shipment">&ctdot;</summary><div>'
     +(cur.closed?'<button type="button" class="btn btn-sm" data-t="'+t+'" onclick="shpFinish(this.dataset.t,true)">Reopen</button>':(stt!=='done'?'<button type="button" class="btn btn-sm" data-t="'+t+'" onclick="shpFinish(this.dataset.t)" title="Done counting this shipment. Anything not counted goes on the short / over report.">Finish</button>':''))
-    +'<button type="button" class="btn btn-sm" data-t="'+t+'" onclick="shpRemove(this.dataset.t)" title="Take this shipment off the list">Remove</button></div></details></div>'
-    +'<dl class="rs-facts">'+fact('Packing slip',escHtml(cur.slip||''))+fact('Dated',escHtml(longDate(cur.date)))+fact('Boxes',escHtml(allBoxes.join(', ')))+fact('Vendor',escHtml(cur.vendor||''))+'</dl>'+(onlyRows?'<div class="t3s" style="margin-top:8px">Showing only what matches your search.</div>':'')+'</div>';
+    +'<button type="button" class="btn btn-sm" data-t="'+t+'" onclick="shpRemove(this.dataset.t)" title="Take this shipment off the list">Remove</button>'
+    +(vendors.length&&!(cur.rows||[]).some(function(r){return r.got>0||r.manual;})?'<label class="t3s" style="display:block">Wrong vendor?<select class="form-input" style="width:100%;margin-top:3px" data-t="'+t+'" onchange="shpSetVendor(this.dataset.t,this.value)">'+[vendor].concat(vendors.filter(function(v){return v!==vendor;})).map(function(v){return '<option value="'+escHtml(v)+'">'+escHtml(v||'Choose\u2026')+'</option>';}).join('')+'</select></label>':'')+'</div></details></div>'
+    +'<dl class="rs-facts">'+fact('Packing slip',escHtml(cur.slip||''))+fact('Dated',escHtml(longDate(cur.date)))+fact('Boxes',escHtml(allBoxes.join(', ')))+fact('Vendor',escHtml(shpVendorOf(cur)||''))+'</dl>'+(onlyRows?'<div class="t3s" style="margin-top:8px">Showing only what matches your search.</div>':'')+'</div>';
   var foot=stt==='done'?'':'<div class="rs-ft"><span>Counts come from the packing slip. Change any that are different.</span><button type="button" class="btn btn-primary" id="shp-all" data-t="'+t+'" onclick="shpReceive(this.dataset.t)"'+(SHP.busy?' disabled':'')+'>'+(SHP.busy?'Receiving&hellip;':'Receive all')+'</button></div>';
   setTimeout(shpCount,0);
   return cards+hd+body+foot;
@@ -31940,7 +31964,7 @@ function shpStep(i,d){
   var e=document.getElementById('shp-q-'+i);if(!e)return;
   e.value=Math.max(0,(parseFloat(e.value)||0)+d);e.dispatchEvent(new Event('input',{bubbles:true}));
 }
-Object.assign(window,{shpUpload:shpUpload,shpOpen:shpOpen,shpClose:shpClose,shpTab:shpTab,shpVendor:shpVendor,shpPick:shpPick,shpRemove:shpRemove,shpReceive:shpReceive,renderPOShipments:renderPOShipments,shpSearch:shpSearch,shpDraft:shpDraft,shpBodyHtml:shpBodyHtml,shpGo:shpGo,shpLineChips:shpLineChips,shpFinish:shpFinish,shpReportCopy:shpReportCopy,shpReportCsv:shpReportCsv,shpPrint:shpPrint,shpCheck:shpCheck,shpStep:shpStep,shpCount:shpCount});
+Object.assign(window,{shpUpload:shpUpload,shpOpen:shpOpen,shpClose:shpClose,shpTab:shpTab,shpVendor:shpVendor,shpSetVendor:shpSetVendor,shpPick:shpPick,shpRemove:shpRemove,shpReceive:shpReceive,renderPOShipments:renderPOShipments,shpSearch:shpSearch,shpDraft:shpDraft,shpBodyHtml:shpBodyHtml,shpGo:shpGo,shpLineChips:shpLineChips,shpFinish:shpFinish,shpReportCopy:shpReportCopy,shpReportCsv:shpReportCsv,shpPrint:shpPrint,shpCheck:shpCheck,shpStep:shpStep,shpCount:shpCount});
 
 // ---- [v23.238] RECORD A SHIPMENT by hand: which parts are in a tracking number. Saved in the same store as vendor-file shipments, so check-in by tracking works the same.
 var SREC=null;
@@ -31949,7 +31973,7 @@ function shpRecFind(st,t){var n=shpRecTrk(t);return Object.keys(st.ships).find(f
 // per open PO line: how many are already on the way in unfinished shipments (receipts typed on the PO page are taken off first)
 function shpLineComing(line,skipTracking){
   var st=shpStore(),openOut=0,gotAll=0,base=null,skip=shpRecTrk(skipTracking),pools={},byKey={};
-  Object.keys(st.ships).forEach(function(t){var sx=st.ships[t],v=sx.vendor||'';
+  Object.keys(st.ships).forEach(function(t){var sx=st.ships[t],v=shpVendorOf(sx)||'';
     (sx.rows||[]).forEach(function(r){
       var id=r.lineId;if(!id){pools[v]=pools[v]||shpOpenLines(v);var m=shpMatch(v,r,pools[v]);id=m.line&&m.line.id;}
       if(String(id)!==String(line.id))return;
