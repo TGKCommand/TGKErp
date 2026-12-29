@@ -1,4 +1,5 @@
-/* Drop-ship queue add-on: shows Shopify's outside vendor and status (Printful, Collective).
+/* Drop-ship queue add-on: shows Shopify's outside vendor and status (Printful, Collective),
+   and the shipping option the customer picked at checkout.
    Also moves an Open line to Ordered once the supplier has accepted it or is working on it. */
 (() => {
   const URL_ = 'https://piamamighqiielfztgic.supabase.co'
@@ -23,7 +24,7 @@
         const td = tr.children
         if (td.length < heads.length) continue
         const order = (td[col('ORDER')].textContent.match(/#\d+/) || [])[0]
-        if (order) out.push({ tr, order, sku: td[col('SKU')].textContent.trim().toUpperCase(), pn: td[col('SKU')].textContent.trim(), vendor: td[col('VENDOR')], status: td[col('STATUS')] })
+        if (order) out.push({ tr, order, sku: td[col('SKU')].textContent.trim().toUpperCase(), pn: td[col('SKU')].textContent.trim(), ship: td[col('SHIP TO')], vendor: td[col('VENDOR')], status: td[col('STATUS')] })
       }
     }
     return out
@@ -50,7 +51,26 @@
     if (moved) [...document.querySelectorAll('button')].find(b => /^\W*Refresh$/.test(b.textContent.trim()) && b.offsetParent)?.click()
   }
 
+  // Anything quicker than the usual service stands out, so it is not ordered by ground.
+  const FAST = /express|expedit|overnight|next.?day|second.?day|2nd.?day|[123].?day|priority|\bair\b|rush|saver/i
+  const NOT_FAST = /standard|ground|economy|international|worldwide|[3-9] ?(-|to) ?\d+/i
+  function paintShipping(row) {
+    const lines = cache.get(row.order)?.shipping
+    if (!lines || row.ship.querySelector('[data-sm]')) return
+    const el = document.createElement('div')
+    el.dataset.sm = '1'
+    const text = lines.map(l => l.title + (l.amount > 0 ? ' ($' + l.amount.toFixed(2) + ')' : /free/i.test(l.title) ? '' : ' (free)')).join(' + ')
+    const fast = lines.some(l => FAST.test(l.title) && !NOT_FAST.test(l.title))
+    el.textContent = text || 'No shipping option on this order'
+    el.title = text ? 'What the customer chose at checkout' : 'Shopify has no shipping line for this order'
+    el.style.cssText = 'margin-top:3px;font-size:var(--t-xs);font-weight:600;' + (fast
+      ? 'display:inline-block;background:#fff0d9;color:#8a5200;border-radius:4px;padding:1px 6px'
+      : 'color:var(' + (text ? '--teal' : '--text3') + ')')
+    ;(row.ship.querySelector('div > div') || row.ship).appendChild(el)
+  }
+
   function paint(row) {
+    paintShipping(row)
     const part = partFor(row)
     if (!part || row.status.querySelector('[data-vs]')) return
     const tag = (cell, text, bg, fg) => {
@@ -82,7 +102,7 @@
         for (let i = 0; i < ids.length; i += 25) {
           const data = await call('/functions/v1/shopify-vendor-status', { method: 'POST', body: JSON.stringify({ orderIds: ids.slice(i, i + 25) }) })
           if (!data.canSeeVendors) console.warn('[vendor-status] Shopify token cannot see outside vendors')
-          data.orders.forEach(o => cache.set(o.order, { at: Date.now(), parts: o.parts }))
+          data.orders.forEach(o => cache.set(o.order, { at: Date.now(), parts: o.parts, shipping: o.shipping }))
         }
       } catch (e) {
         need.forEach(o => cache.set(o, { at: Date.now(), parts: [] }))
