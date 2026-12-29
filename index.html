@@ -712,7 +712,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.260';
+const TGK_ERP_VERSION = 'v23.261';
 const TGK_ERP_BUILD_DATE = '2026-12-28';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -1223,7 +1223,7 @@ function prodControls(c){
    +'<label style="display:flex;align-items:center;gap:6px;font-size:var(--t-sm);cursor:pointer" title="Short on raw parts, but you can cover the orders by unpacking assemblies already in stock"><input type="checkbox" '+(sf.unpackOnly?'checked':'')+' onchange="setFilter(\'production\',\'unpackOnly\',this.checked)">Can unpack to cover <span class="t3s">('+c.nUnp+')</span></label>'
    +(any?'<button type="button" class="btn btn-sm" onclick="(function(){var f=S.filters.production||(S.filters.production={});f.status=\'\';f.type=\'\';f.search=\'\';f.openOnly=false;f.unpackOnly=false;render();})()"><span class="ic ic-x"></span>Clear</button>':'')
    +'<span style="flex:1"></span>'
-   +'<button type="button" class="btn btn-primary btn-sm" onclick="startWorkOrder()" title="Select assemblies to build today — see combined pick list and print shop floor sheet"><span class="ic ic-clipboard"></span>Work Order</button>'
+   +'<button type="button" class="btn btn-primary btn-sm" onclick="woOpenOrStart()" title="'+(Object.keys(S.workOrderBuilds||{}).length?'Open the saved work order':'Select assemblies to build today — see combined pick list and print shop floor sheet')+'"><span class="ic ic-clipboard"></span>Work Order'+(Object.keys(S.workOrderBuilds||{}).length?' ('+Object.keys(S.workOrderBuilds).length+' open)':'')+'</button>'
    +'<button type="button" class="btn btn-sm" onclick="S.customPackMode=true;S.customPackLines=[];render()" title="Manually record packed units for any SKU"><span class="ic ic-box"></span>Custom Pack</button></div>';
   var grp=function(inner){return '<div style="display:flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:var(--r-md);padding:0 10px 0 12px;min-height:34px;background:var(--bg1)">'+inner+'</div>';};
   var pill=function(t,c2){return '<span style="font-size:11px;font-weight:700;padding:1px 8px;border-radius:999px;color:'+c2+';border:1px solid '+c2+'">'+t+'</span>';};
@@ -2113,7 +2113,7 @@ function setupRealtime(){
       rtRender(['assemblies','dashboard','inventory','planning','purchases','packqueue','lookup','cyclecounts','pobuilder','boms','pricelist','production']);
     })
     .on('postgres_changes',{event:'*',schema:'public',table:'dealer_order_requests'},p=>{_rtSeen('dealer_order_requests');try{if(typeof dsLiveChange==='function')dsLiveChange(p);}catch(e){console.warn('[TGK] dealer orders live update failed:',e);}})
-  .on('postgres_changes',{event:'*',schema:'public',table:'settings'},p=>{var r=p.new;if(r&&/^hold_desk_/.test(r.key||'')){S.settings=S.settings||{};S.settings[r.key]=r.value;rtRender(['sales']);}})
+  .on('postgres_changes',{event:'*',schema:'public',table:'settings'},p=>{var r=p.new;if(r&&r.key==='open_work_order')sdRemote('wo',r);else if(r&&r.key==='po_cart')sdRemote('cart',r);if(r&&/^hold_desk_/.test(r.key||'')){S.settings=S.settings||{};S.settings[r.key]=r.value;rtRender(['sales']);}})
   .on('postgres_changes',{event:'*',schema:'public',table:'sales'},p=>{_rtSeen('sales');
    try{if(typeof dsLiveSale==='function')dsLiveSale(p);}catch(_e){}   // [v23.58] a dealer's open portal learns of the shipment or status change
       if(p.eventType==='INSERT'){
@@ -4025,7 +4025,7 @@ function renderDashboard(){
  const customsShipped=((S._customsShipped&&S._customsShipped.problems)||[]).length;   // (v23.96)
  const customsOff=!!(S.ops&&S.ops.jobs&&S.ops.jobs.some(function(j){return j.name==='customs_fill'&&j.enabled===false;}));
  const staleDrafts=S.purchases.filter(p=>p.status==='Draft'&&String(p.order_date||p.created_at||'').slice(0,10)&&String(p.order_date||p.created_at||'').slice(0,10)<daysAgo(7)).length;
-  const invVal=S.parts.reduce((s,p)=>s+Math.max(0,p.total_unpckgd||0)*(p.unit_cost||0),0);
+  const invVal=S.parts.reduce((s,p)=>s+Math.max(0,p.total_unpckgd||0)*valuationUnitCost(p),0);
   const openOrders  =countGroupedStatus('Open');
   const onHoldCount =countGroupedStatus('On Hold');
   const packedCount =countGroupedStatus('Packed');
@@ -5772,7 +5772,7 @@ function renderInventory(){
     list.forEach(p=>{const v=p.vendor||'No Vendor';(groups[v]=groups[v]||[]).push(p);});
     Object.keys(groups).sort().forEach(v=>{
       const gList=groups[v];
-      const gVal=gList.reduce((s,p)=>s+Math.max(0,p.total_unpckgd||0)*(p.unit_cost||0),0);
+      const gVal=gList.reduce((s,p)=>s+Math.max(0,p.total_unpckgd||0)*valuationUnitCost(p),0);
       const gNeed=gList.filter(p=>effectiveWkDemand(p)>0&&wks(p)!==null&&wks(p)<(ltWeeks(p)+2)).length;
       bodyHtml+=`<tr style="background:var(--bg3)"><td colspan="8" style="padding:6px 10px;font-size:var(--t-sm);font-weight:700;color:var(--text2);border-top:2px solid var(--border)">
         <span style="color:var(--orange)">${v}</span>
@@ -5796,7 +5796,7 @@ function renderInventory(){
   <div class="kpi-grid kpi-grid-3">
     <div class="kpi"><div class="kpi-label">Total Part SKUs</div><div class="kpi-value">${S.parts.filter(p=>!p.discontinued).length}</div></div>
     <div class="kpi kpi-yellow"><div class="kpi-label">Reorder Needed</div><div class="kpi-value">${reorderCnt}</div><div class="kpi-sub">Within lead time window</div></div>
-    <div class="kpi kpi-teal"><div class="kpi-label">Raw Parts Value</div><div class="kpi-value" style="font-size:var(--t-xl)">${fc(S.parts.filter(p=>!p.discontinued).reduce((s,p)=>s+Math.max(0,p.total_unpckgd||0)*(p.unit_cost||0),0))}</div></div>
+    <div class="kpi kpi-teal"><div class="kpi-label">Raw Parts Value</div><div class="kpi-value" style="font-size:var(--t-xl)">${fc(S.parts.filter(p=>!p.discontinued).reduce((s,p)=>s+Math.max(0,p.total_unpckgd||0)*valuationUnitCost(p),0))}</div></div>
   </div>
   <div class="filter-bar">
     <div class="search-wrap"><span class="search-icon"><span class="ic ic-search"></span></span>
@@ -21166,7 +21166,7 @@ function openModal(type,data){
     title='Edit PO — '+(data.vendor||'');
     body=`<div class="form-row"><div class="form-group"><label class="form-label">Vendor</label>${buildVendorSelect('eph-vendor',data.vendor||'')}</div></div>
     <div class="form-row cols-2">${fi('eph-arrival','Expected Arrival',data.arrival_date||'','type="date"')} ${fi('eph-orderdate','Order Date',data.order_date||'','type="date"')}</div>
-    <div class="form-row cols-2">${fi('eph-freight','Freight + Duties ($)',data.freight_cost||0,'type="number" step="0.01" min="0" title="Total freight, duties, and import fees for this PO. Prorated across lines by value for landed cost."')} ${fi('eph-notes','Notes',data.notes||'')}</div>
+    <div class="form-row cols-2">${fi('eph-freight','Freight + Duties ($)',data.freight_cost||0,'type="number" step="0.01" min="0" title="Total freight, duties, and import fees for this PO. Spread over the parts by value and added to their cost in BOMs, margins and stock value."')} ${fi('eph-notes','Notes',data.notes||'')}</div>
     <div class="modal-footer"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn btn-primary" onclick="submitEditPOHeader('${data.id}')">Save PO</button></div>`;
   }
   else if(type==='addSale'){
@@ -24950,7 +24950,7 @@ const REPORT_DEFS = [
 window.takeValuationSnapshot=async function(){
   // Inventory valuation: raw parts at unit_cost + finished goods at BOM cost. Stored in settings under a dated key.
   var partsVal=0,partsUnits=0;
-  S.parts.forEach(function(p){if(p.discontinued)return;var oh=Math.max(0,p.total_unpckgd||0);partsVal+=oh*(p.unit_cost||0);partsUnits+=oh;});
+  S.parts.forEach(function(p){if(p.discontinued)return;var oh=Math.max(0,p.total_unpckgd||0);partsVal+=oh*valuationUnitCost(p);partsUnits+=oh;});
   var fgVal=0,fgUnits=0;
   S.assemblies.forEach(function(a){if(a.discontinued)return;var oh=Math.max(0,a.total_on_hand||0);if(!oh)return;var c=(typeof bomCostOf==='function'?bomCostOf(a.pn,0):0)||0;fgVal+=oh*c;fgUnits+=oh;});
   var snap={date:new Date().toISOString().slice(0,10),taken_at:new Date().toISOString(),by:S.currentUser||null,
@@ -25806,7 +25806,7 @@ function buildReportRows(id, preset, customFrom, customTo){
       const dead=(S.parts||[]).filter(function(p){return !p.discontinued&&!isUsed(p)&&!isSold(p);}); // discontinued items live in their own report
       const cols=['SKU','Description','Category','On Hand','Unit Cost','On-Hand Value','Last Sale (ever)'];
       const data=dead.map(function(p){
-        const oh=p.total_unpckgd||0, uc=p.unit_cost||0;
+        const oh=p.total_unpckgd||0, uc=valuationUnitCost(p);
         const ls=lastSale[p.pn]||(p.new_sku?lastSale[p.new_sku]:'')||'';
         return {'SKU':dispPn(p),'Description':p.description||'','Category':p.category||'','On Hand':oh,'Unit Cost':uc,'On-Hand Value':+(oh*uc).toFixed(2),'Last Sale (ever)':ls?ls.slice(0,10):'never'};
       }).sort(function(a,b){return b['On-Hand Value']-a['On-Hand Value'];});
@@ -25817,7 +25817,7 @@ function buildReportRows(id, preset, customFrom, customTo){
       const cols=['Type','SKU','Description','Category','On Hand','Cost Basis ($)','Value ($)','Location'];
       const rowsD=[
         ...S.parts.filter(function(p){return p.discontinued;}).map(function(p){
-          const oh=p.total_unpckgd||0, uc=p.unit_cost||0;
+          const oh=p.total_unpckgd||0, uc=valuationUnitCost(p);
           return {'Type':'Part','SKU':dispPn(p),'Description':p.description||'','Category':p.category||'','On Hand':oh,'Cost Basis ($)':+uc.toFixed(4),'Value ($)':+(oh*uc).toFixed(2),'Location':p.location||''};
         }),
         ...S.assemblies.filter(function(a){return a.discontinued;}).map(function(a){
@@ -25946,7 +25946,7 @@ function buildReportRows(id, preset, customFrom, customTo){
     case 'inv_snapshot':{
       const cols=['Part #','Description','Category','Vendor','On Hand','Unit Cost ($)','Total Value ($)','Location','Min','Max','Safety','Lead Time (wks)'];
       // [v23.57] Value never goes below zero: a part showing negative stock is worth nothing here, the same rule the valuation and the dashboard use.
-      const data=S.parts.filter(p=>!p.discontinued).map(p=>({'Part #':p.pn,'Description':p.description||'','Category':p.category||'','Vendor':p.vendor||'','On Hand':p.total_unpckgd||0,'Unit Cost ($)':p.unit_cost||0,'Total Value ($)':+(Math.max(0,p.total_unpckgd||0)*(p.unit_cost||0)).toFixed(2),'Location':p.location||'','Min':p.min_qty||0,'Max':p.max_qty||0,'Safety':p.safety_stock||0,'Lead Time (wks)':p.lead_time_weeks||0}));
+      const data=S.parts.filter(p=>!p.discontinued).map(p=>({'Part #':p.pn,'Description':p.description||'','Category':p.category||'','Vendor':p.vendor||'','On Hand':p.total_unpckgd||0,'Unit Cost ($)':+valuationUnitCost(p).toFixed(4),'Total Value ($)':+(Math.max(0,p.total_unpckgd||0)*valuationUnitCost(p)).toFixed(2),'Location':p.location||'','Min':p.min_qty||0,'Max':p.max_qty||0,'Safety':p.safety_stock||0,'Lead Time (wks)':p.lead_time_weeks||0}));
       return{cols,data,note:'Raw parts only (finished goods are in Assemblies On-Hand and Inventory Valuation). Negative stock is valued at zero.'};
     }
 
@@ -25955,7 +25955,7 @@ function buildReportRows(id, preset, customFrom, customTo){
       // Snapshot records, so the two totals now agree. This report used to list raw parts only.
       const cols=['Type','Part #','Description','Vendor','On Hand','Unit Cost ($)','Total Value ($)'];
       let pv=0,fv=0;
-      const parts=S.parts.filter(p=>!p.discontinued&&(p.total_unpckgd||0)>0).map(p=>{const oh=p.total_unpckgd||0,uc=p.unit_cost||0;pv+=oh*uc;return{'Type':'Part','Part #':p.pn,'Description':p.description||'','Vendor':p.vendor||'','On Hand':oh,'Unit Cost ($)':+uc.toFixed(4),'Total Value ($)':+(oh*uc).toFixed(2)};});
+      const parts=S.parts.filter(p=>!p.discontinued&&(p.total_unpckgd||0)>0).map(p=>{const oh=p.total_unpckgd||0,uc=valuationUnitCost(p);pv+=oh*uc;return{'Type':'Part','Part #':p.pn,'Description':p.description||'','Vendor':p.vendor||'','On Hand':oh,'Unit Cost ($)':+uc.toFixed(4),'Total Value ($)':+(oh*uc).toFixed(2)};});
       const fgs=S.assemblies.filter(a=>!a.discontinued&&(a.total_on_hand||0)>0).map(a=>{const oh=a.total_on_hand||0,bc=(typeof bomCostOf==='function'?bomCostOf(a.pn,0):0)||0;fv+=oh*bc;return{'Type':a.is_subassembly?'Subassembly':'Finished good','Part #':dispPn(a),'Description':a.description||'','Vendor':'','On Hand':oh,'Unit Cost ($)':+bc.toFixed(4),'Total Value ($)':+(oh*bc).toFixed(2)};});
       const data=parts.concat(fgs).sort((a,b)=>b['Total Value ($)']-a['Total Value ($)']);
       const blank={'Description':'','Vendor':'','On Hand':'','Unit Cost ($)':''};
@@ -26790,8 +26790,8 @@ function partDossier(pn){
     <div class="kpi ${(p.total_unpckgd||0)<=rp?'kpi-red':'kpi-teal'}"><div class="kpi-label">On Hand</div><div class="kpi-value">${fn(p.total_unpckgd||0)}</div><div class="kpi-sub">Bin: ${p.location||'unassigned'}</div></div>
     <div class="kpi"><div class="kpi-label">Weeks of Stock</div><div class="kpi-value" style="color:${wkColor(w)}">${w!==null?w+'w':'—'}</div><div class="kpi-sub">${avgWk(p).toFixed(1)}/wk · live from sales</div></div>
     <div class="kpi kpi-orange"><div class="kpi-label">Reorder Pt / Min / Max</div><div class="kpi-value" style="font-size:var(--t-lg)">${rp}<span class="t3s"> / ${p.min_qty||0} / ${p.max_qty||0}</span></div></div>
-    <div class="kpi"><div class="kpi-label">Unit Cost</div><div class="kpi-value" style="font-size:var(--t-xl)">${fc(p.unit_cost||0)}</div><div class="kpi-sub">${p.vendor||'no vendor'} · ${ltWeeks(p)}w lead</div></div>
-    <div class="kpi kpi-green">${(()=>{const _m=msrpOfPart(p);const _pf=_m.val-(p.unit_cost||0);const _mg=_m.val>0?(_pf/_m.val*100):null;return `<div class="kpi-label">${_m.entered?'MSRP (entered)':'Suggested MSRP'}</div><div class="kpi-value" style="font-size:var(--t-lg)">${fc(_m.val,2)}</div><div class="kpi-sub">${_m.entered?`Profit ${fc(_pf,2)}${_mg!==null?' \u00b7 '+_mg.toFixed(0)+'% margin':''} \u00b7 entered MSRP`:'unit cost \u00d7 1.6 \u2014 60% above cost'}</div>`;})()}</div>
+    <div class="kpi"><div class="kpi-label">Unit Cost</div><div class="kpi-value" style="font-size:var(--t-xl)">${fc(p.unit_cost||0)}</div><div class="kpi-sub">${freightPerUnit(p.pn)>0?`<b style="color:var(--orange)">${fc(valuationUnitCost(p))} landed</b> (+${fc(freightPerUnit(p.pn))} freight) · `:''}${p.vendor||'no vendor'} · ${ltWeeks(p)}w lead</div></div>
+    <div class="kpi kpi-green">${(()=>{const _m=msrpOfPart(p);const _pf=_m.val-valuationUnitCost(p);const _mg=_m.val>0?(_pf/_m.val*100):null;return `<div class="kpi-label">${_m.entered?'MSRP (entered)':'Suggested MSRP'}</div><div class="kpi-value" style="font-size:var(--t-lg)">${fc(_m.val,2)}</div><div class="kpi-sub">${_m.entered?`Profit ${fc(_pf,2)}${_mg!==null?' \u00b7 '+_mg.toFixed(0)+'% margin':''} \u00b7 entered MSRP`:'unit cost \u00d7 1.6 \u2014 60% above cost'}</div>`;})()}</div>
   </div>
   ${(()=>{
     const br=(Array.isArray(p.price_breaks)?p.price_breaks:[]).filter(b=>b&&b.qty&&b.price>0).sort((a,b)=>a.qty-b.qty);
@@ -27440,13 +27440,10 @@ function addAllReorder(vendorFilter){
   S.parts.forEach(p=>{
     if(p.discontinued)return;
     if(vendorFilter&&(p.vendor||'')!==vendorFilter)return;
-    const rp=calcReorderPoint(p);
-    if(Math.max(0,(p.total_unpckgd||0)-boReserved(p.pn))>rp)return;
-    const sq=calcSuggestedQty(p);const moq=p.moq||0;
-    if(moq>0&&sq<moq)return;
-    const oq=Math.max(sq,moq);
+    if(!partNeedsReorder(p))return;   // [v23.261] the same test as the reorder list, so everything flagged is added
+    const oq=Math.max(calcSuggestedQty(p),p.moq||0);
     if(oq<=0)return;
-    if(!S.poCart.find(c=>c.pn===p.pn)){S.poCart.push({pn:p.pn,qty:oq});added++;}
+    if(!S.poCart.find(c=>c.pn===p.pn)){S.poCart.push({pn:p.pn,qty:oq,unitCost:costForQty(p,oq)});added++;}
   });
   if(added)saveCart();
   toast(added?added+' parts added to cart':'Nothing new to add');
@@ -27488,15 +27485,16 @@ window.recalcCart=function(){
     var fresh=Math.max(calcSuggestedQty(p),p.moq||0);
     if(fresh>0&&fresh!==c.qty){c.qty=fresh;changed++;}
   });
-  // Drop lines that no longer need ordering at all
-  var before=S.poCart.length;
-  S.poCart=S.poCart.filter(function(c){var p=partByPn(c.pn);return !p||calcSuggestedQty(p)>0||c.qty>0;});
+  // [v23.261] lines nothing suggests ordering any more: offer to take them out (they may be there on purpose)
+  var _idle=S.poCart.filter(function(c){var p=partByPn(c.pn);return p&&!(calcSuggestedQty(p)>0);});
+  if(_idle.length&&confirm(_idle.length+' line'+(_idle.length===1?' does':'s do')+' not need ordering right now:\n\n'+_idle.slice(0,12).map(function(c){return '  '+dispSku(c.pn)+' x '+c.qty;}).join('\n')+(_idle.length>12?'\n  and '+(_idle.length-12)+' more':'')+'\n\nOK = take them out of the cart\nCancel = keep them')){S.poCart=S.poCart.filter(function(c){return _idle.indexOf(c)<0;});changed+=_idle.length;}
   saveCart();render();
   toast(changed?('\u21bb '+changed+' cart line'+(changed!==1?'s':'')+' updated to current suggested qty'):'Cart is already up to date');
 };
 function saveCart(){
   try{localStorage.setItem('tgk_po_cart',JSON.stringify({cart:S.poCart||[],shipping:S.poCartShipping||{}}));}
   catch(e){}
+  clearTimeout(S._cartT);S._cartT=setTimeout(function(){sdPush('cart');},300);   // [v23.261] shared with everyone
 }
 function loadCart(){
   try{
@@ -27508,8 +27506,13 @@ function loadCart(){
   }catch(e){}
 }
 async function submitPOCart(){
+  if(S._cartBusy)return;S._cartBusy=true;try{return await _submitPOCart();}finally{S._cartBusy=false;}
+}
+async function _submitPOCart(){
   try{kitCartNormalize();}catch(_e){}
-  if(!S.poCart.length)return;
+  clearTimeout(S._cartT);
+  if(!await sdPush('cart')){toast('The PO cart could not be checked with the server. No PO was made: try again in a moment.',7000);return;}   // [v23.261] shared cart: work from what everyone sees
+  if(!S.poCart.length){toast('The cart is empty');render();return;}
   const pm={};S.parts.forEach(p=>pm[p.pn]=p);
   const groups={};
   S.poCart.forEach(c=>{
@@ -27521,6 +27524,12 @@ async function submitPOCart(){
   const vendors=Object.keys(groups);
   const summary=vendors.map(v=>v+' ('+groups[v].length+' line'+(groups[v].length>1?'s':'')+')').join(', ');
   if(!confirm('Create '+vendors.length+' Draft PO'+(vendors.length>1?'s':'')+' for: '+summary+'?\n\nYou\'ll review and approve each one before placing the order.'+advDupSummary(S.poCart.map(function(c){return c.pn;}))))return;
+  // [v23.261] take the whole cart first, so two people can never turn the same cart into POs twice. Anything that fails goes back.
+  const _seen=SD.cart.base,_tk=await _sdMutate('cart',function(rem){return _sdSame(rem,_seen)?{}:null;});
+  if(!_tk.ok){toast('The PO cart could not be checked with the server. No PO was made: try again in a moment.',7000);return;}
+  if(_tk.stopped){await sdPull('cart');renderCartPanel();render();toast('Someone changed the cart just now. No PO was made: look it over and press Create again.',9000);return;}
+  const _ship=S.poCartShipping||{};SD.cart.base={};S.poCart=[];S.poCartShipping={};saveCart();
+  const _back=[];let _made=0;
   const newPOIds=[];
   for(const v of vendors){
     const items=groups[v];
@@ -27529,12 +27538,12 @@ async function submitPOCart(){
       description:items.length+'-line PO',qty:items.reduce((t,c)=>t+c.qty,0),
       unit_cost:0,status:'Draft',order_date:new Date().toISOString().slice(0,10),updated_at:new Date().toISOString()
     }).select().single();
-    if(error){toast('Error on '+v+': '+error.message);continue;}
+    if(error){toast('Error on '+v+': '+error.message);_back.push(v);continue;}
     const lines=items.map(c=>({po_id:po.id,pn:c.pn,description:pm[c.pn]?.description||c.description||'',qty_ordered:c.qty,unit_cost:c.unitCost!=null?c.unitCost:costForQty(pm[c.pn]||{},c.qty),qty_received:0,status:'Pending'}));
-    const shipping=parseFloat((S.poCartShipping||{})[v])||0;
+    const shipping=parseFloat(_ship[v])||0;
     if(shipping>0)lines.push({po_id:po.id,pn:'SHIPPING',description:'Shipping & Handling',qty_ordered:1,unit_cost:shipping,qty_received:0,status:'Pending'});
-    const {data:insertedLines}=await db.from('po_lines').insert(lines).select();
-    S.poLines[po.id]=insertedLines||lines;
+    const insertedLines=await poInsertLines(po.id,lines);if(!insertedLines){_back.push(v);continue;}
+    S.poLines[po.id]=insertedLines.length?insertedLines:lines;_made++;
     // [FIX] Was unconditional - a realtime INSERT event for this SAME just-created row can win a
     // race against this optimistic local update (the realtime handler already guards against
     // this on its side, but this line didn't guard on its side, so either order still let both
@@ -27543,9 +27552,12 @@ async function submitPOCart(){
     if(!S.purchases.some(function(x){return x.id===po.id;}))S.purchases=[po,...S.purchases];
     newPOIds.push(po.id);
   }
-  S.poCart=[];S.poCartShipping={};saveCart();
+  if(_back.length){_back.forEach(function(v){groups[v].forEach(function(c){if(!S.poCart.find(function(x){return x.pn===c.pn;}))S.poCart.push(c);});if(_ship[v])S.poCartShipping[v]=_ship[v];});saveCart();}
+  S._onOrderMap=null;
+  if(!_made){render();toast('\u26a0 No PO was made. The lines are back in the cart.',9000);return;}
+  if(_back.length)setTimeout(function(){toast('\u26a0 '+_back.join(', ')+': PO not made. Those lines are back in the cart.',10000);},3500);
   S.filters.po={status:'Draft'};
-  toast('<span class="ic ic-check"></span>'+vendors.length+' Draft PO'+(vendors.length>1?'s':'')+' created — review and click "Approve" to place each order');
+  toast('<span class="ic ic-check"></span>'+_made+' Draft PO'+(_made>1?'s':'')+' created — review and click "Approve" to place each order');
   // [FIX] Was auto-opening the just-created PO's detail view for the single-PO case. Jon wants
   // to land back on the Purchase Orders list after confirming, not jump into the detail page.
   nav('purchases');
@@ -27998,7 +28010,7 @@ function costForQty(p, qty){
    Deliberately the stored unit_cost: what the part costs at your normal purchase volume,
    not the price of buying one at a time. Letting a 1+ penalty tier through here would
    inflate every BOM that uses the part and cascade into margins and the price list. */
-function valuationUnitCost(p){return p?(Number(p.unit_cost)||0):0;}
+function valuationUnitCost(p){return p?(Number(p.unit_cost)||0)+freightPerUnit(p.pn):0;}   // [v23.261] landed: the vendor's price plus its share of freight and duties
 window.valuationUnitCost=valuationUnitCost;
 function activeTierNum(p, qty){
   if(!p)return 0;
@@ -30824,9 +30836,9 @@ function renderPODetail(po) {
   const totalOrdered = lines.reduce((s,l)=>s+(l.qty_ordered||0)*(l.unit_cost||0),0);
   const totalReceived = lines.reduce((s,l)=>s+(l.qty_received||0)*(l.unit_cost||0),0);
   const allDone = lines.length>0 && lines.every(poLineDone);
-  const freight = po.freight_cost||0;
-  const landedTotal = totalOrdered + freight;
-  const freightPct = totalOrdered>0 ? freight/totalOrdered : 0; // prorate by line value
+  const freight = poFreightTotal(po);
+  const _goods = Math.max(0,totalOrdered-(freight-(Number(po.freight_cost)||0))), landedTotal = _goods + freight;
+  const freightPct = _goods>0 ? freight/_goods : 0; // prorate by line value
 
   return `
   <div style="display:flex;align-items:center;gap:10px;margin-bottom:16px">
@@ -30838,7 +30850,7 @@ function renderPODetail(po) {
     </div>
     <div style="text-align:right">
       <div class="money-cost" style="font-size:var(--t-lg);font-weight:700">${fc(totalOrdered)}</div>
-      ${freight>0?`<div style="font-size:var(--t-xs);color:var(--text3)" title="Parts ${fc(totalOrdered)} + freight/duties ${fc(freight)}">Landed: <b style="color:var(--orange)">${fc(landedTotal)}</b> (+${(freightPct*100).toFixed(1)}%)</div>`:''}
+      ${freight>0?`<div style="font-size:var(--t-xs);color:var(--text3)" title="Parts ${fc(totalOrdered)} + freight/duties ${fc(freight)}">Landed: <b style="color:var(--orange)">${fc(landedTotal)}</b> (+${(freightPct*100).toFixed(1)}%)</div>`:(po.status!=='Draft'?`<button class="btn btn-sm" style="margin-top:3px" onclick="openEditPOHeader('${po.id}')" title="Add what shipping, duties and import fees cost, so part costs and margins include them">+ Freight / duties</button>`:'')}
     </div>
     ${po.status==='Draft'?`<button class="btn btn-primary" style="background:var(--orange);border-color:var(--orange);font-size:var(--t-md);padding:8px 18px" onclick="approvePO('${po.id}')"><span class="ic ic-upload"></span>Approve &amp; Place Order</button>`:''}
     ${!allDone&&po.status!=='Draft'&&!_part?`<button class="btn btn-primary" onclick="receiveAllLines('${po.id}')"><span class="ic ic-check"></span>Receive All</button>`:''}
@@ -31471,7 +31483,8 @@ async function submitEditPOHeader(poId){
   if(error){toast('Error: '+error.message);return;}
   S.purchases=S.purchases.map(function(p){return p.id===poId?Object.assign({},p,payload):p;});
   logAction('Edited PO header ('+vendor+')','purchases',null,_prevPO||null,payload).catch(function(){});
-  closeModal();render();toast('PO updated');
+  freightClear();
+  closeModal();render();toast('PO updated'+(freight!==(Number(_prevPO&&_prevPO.freight_cost)||0)?': freight and duties now count in the cost of the parts received on it':''));
 }
 
 /* ================= SHIPMENTS: receive by tracking number (v23.143) =================
@@ -32970,6 +32983,7 @@ function renderPackQueue(){
   if(S.customPackMode)return renderCustomPackList();
 
   const cov=S.buildCoverage||4;
+  woSync();
   const sf=S.filters.production||{};
   const qSearch=(sf.search||'').toLowerCase();
 
@@ -33412,6 +33426,190 @@ function _woTakeSub(pn,qty,pool,builds,touched,depth){
   return true;
 }
 
+/* ================= [v23.261] SHARED LISTS: the open work order and the PO cart =================
+   Both used to live in one browser (the work order only until a refresh). Each is one row in settings (open_work_order, po_cart), live on every device.
+   A save re-reads the row and applies only what this screen changed, then writes only if nobody wrote in between (updated_at), so two people never wipe
+   each other's lines. A save that fails is kept in this browser and sent again. */
+var SD={wo:{key:'open_work_order',base:{},ready:false,q:Promise.resolve()},cart:{key:'po_cart',base:{},ready:false,q:Promise.resolve()}};
+function _sdStr(v){if(v===null||typeof v!=='object')return JSON.stringify(v===undefined?null:v);if(Array.isArray(v))return '['+v.map(_sdStr).join(',')+']';return '{'+Object.keys(v).filter(function(k){return v[k]!==undefined;}).sort().map(function(k){return JSON.stringify(k)+':'+_sdStr(v[k]);}).join(',')+'}';}
+function _sdSame(a,b){var x=Object.keys(a),y=Object.keys(b);return x.length===y.length&&x.every(function(k){return k in b&&_sdStr(a[k])===_sdStr(b[k]);});}
+function _sdGet(n){
+  var o={};
+  if(n==='wo')Object.keys(S.workOrderBuilds||{}).forEach(function(pn){var sp=(S.workOrderSplit||{})[pn],v={q:Math.max(1,parseInt(S.workOrderBuilds[pn])||1)};if(sp&&sp.restock){v.run=sp.run;v.restock=sp.restock;}o['b|'+pn]=v;});
+  else{(S.poCart||[]).forEach(function(c){if(c&&c.pn)o['l|'+c.pn]=JSON.parse(JSON.stringify(c));});var sh=S.poCartShipping||{};Object.keys(sh).forEach(function(v){if(parseFloat(sh[v])>0)o['s|'+v]=parseFloat(sh[v]);});}
+  return o;
+}
+function _sdSet(n,o){
+  if(n==='wo'){S.workOrderBuilds={};S.workOrderSplit={};Object.keys(o).forEach(function(k){var pn=k.slice(2);S.workOrderBuilds[pn]=o[k].q;if(o[k].restock)S.workOrderSplit[pn]={run:o[k].run||0,restock:o[k].restock};});}
+  else{S.poCart=[];S.poCartShipping={};Object.keys(o).forEach(function(k){if(k.slice(0,2)==='l|')S.poCart.push(JSON.parse(JSON.stringify(o[k])));else S.poCartShipping[k.slice(2)]=o[k];});}
+}
+function _sdMerge(base,mine,rem){var out=Object.assign({},rem);Object.keys(mine).forEach(function(k){if(!(k in base)||_sdStr(mine[k])!==_sdStr(base[k]))out[k]=mine[k];});Object.keys(base).forEach(function(k){if(!(k in mine))delete out[k];});return out;}
+function _sdItems(row){var v=row&&row.value,o={};if(typeof v==='string'){try{v=JSON.parse(v);}catch(e){v=null;}}((v&&v.items)||[]).forEach(function(x){if(x&&x[0])o[x[0]]=x[1];});return o;}
+function _sdMeta(n,row){var v=row&&row.value;SD[n].meta=v&&typeof v==='object'?{by:v.by,at:v.at,started:v.started,startedBy:v.startedBy}:null;}
+function _sdKeep(n){try{var D=SD[n],m=_sdGet(n);if(_sdSame(m,D.base))localStorage.removeItem('tgk_sd_'+n);else localStorage.setItem('tgk_sd_'+n,JSON.stringify({base:D.base,mine:m}));}catch(e){}}
+// one at a time per list. fn(what is saved now) returns the new list, or null to stop. Resolves {ok, items, stopped, error}
+function _sdMutate(n,fn){var D=SD[n],p=D.q.then(function(){return _sdMutateNow(n,fn);},function(){return _sdMutateNow(n,fn);});D.q=p.catch(function(){});return p;}
+async function _sdMutateNow(n,fn){
+  var D=SD[n];
+  try{
+    for(var t=0;t<8;t++){
+      var r=await db.from('settings').select('*').eq('key',D.key).limit(1);if(r.error)return {ok:false,error:r.error.message};
+      var row=(r.data||[])[0]||null,rem=_sdItems(row),nx=fn(rem);
+      if(nx===null)return {ok:true,stopped:true,items:rem,row:row};
+      if(row&&_sdSame(nx,rem)){_sdMeta(n,row);D.stamp=row.updated_at;return {ok:true,items:rem,row:row};}
+      var now=new Date(),iso=now.toISOString(),me=(typeof packedByUser==='function'&&packedByUser())||'',old=(row&&row.value)||{},fresh=!Object.keys(rem).length;
+      if(row&&row.updated_at&&Date.parse(row.updated_at)>=now.getTime())iso=new Date(Date.parse(row.updated_at)+1).toISOString();
+      var val={items:Object.keys(nx).map(function(k){return [k,nx[k]];}),by:me,at:iso,started:fresh?iso:(old.started||iso),startedBy:fresh?me:(old.startedBy||me)},w;
+      if(row){var u=db.from('settings').update({value:val,updated_at:iso}).eq('key',D.key);u=row.updated_at?u.eq('updated_at',row.updated_at):u.is('updated_at',null);w=await u.select();}
+      else w=await db.from('settings').insert({key:D.key,value:val,updated_at:iso}).select();
+      if(w.error&&String(w.error.code||'')!=='23505')return {ok:false,error:w.error.message};
+      if(!w.error&&w.data&&w.data.length){var nr=w.data[0];_sdMeta(n,nr);D.stamp=nr.updated_at;return {ok:true,items:nx,row:nr};}
+      await new Promise(function(s){setTimeout(s,60+Math.random()*200);});   // somebody saved first: read again
+    }
+    return {ok:false,error:'it kept changing while saving'};
+  }catch(e){return {ok:false,error:(e&&e.message)||String(e)};}
+}
+async function sdPush(n){
+  var D=SD[n];if(!D.ready){_sdKeep(n);return false;}
+  _sdKeep(n);
+  var mine=null,r=await _sdMutate(n,function(rem){mine=_sdGet(n);return _sdMerge(D.base,mine,rem);});
+  if(!r.ok){
+    if(!D.warned){D.warned=true;toast('\u26a0 '+(n==='wo'?'The work order':'The PO cart')+' is not saved for everyone yet ('+escHtml(r.error||'')+'). It is kept in this browser and will be sent again.',8000);}
+    clearTimeout(D.retry);D.retry=setTimeout(function(){sdPush(n);},15000);return false;
+  }
+  D.warned=false;
+  var cur=_sdGet(n),next=_sdMerge(mine,cur,r.items);D.base=r.items;   // edits made while it was saving stay, and go next
+  if(!_sdSame(cur,next)){_sdSet(n,next);_sdShow(n);}
+  _sdKeep(n);if(!_sdSame(next,r.items))return sdPush(n);
+  if(n==='wo'){var sv=document.getElementById('wo-saved');if(sv)sv.textContent=woSavedText();}
+  return true;
+}
+function _sdShow(n){
+  if(n==='wo'){rtRender(['packqueue']);return;}
+  updateCartBadge();var b=document.getElementById('cart-body'),pnl=document.getElementById('cart-panel');
+  if(b&&pnl&&pnl.classList.contains('open')&&!b.contains(document.activeElement))renderCartPanel();
+  rtRender(['planning','pobuilder','kits','purchases']);
+}
+function sdRemote(n,row){
+  var D=SD[n];if(!D.ready||!row||(D.stamp&&row.updated_at&&Date.parse(row.updated_at)<=Date.parse(D.stamp)))return;
+  var rem=_sdItems(row),cur=_sdGet(n),m=_sdMerge(D.base,cur,rem);D.base=rem;D.stamp=row.updated_at;_sdMeta(n,row);
+  if(!_sdSame(cur,m)){_sdSet(n,m);_sdShow(n);}
+  if(!_sdSame(m,rem))sdPush(n);else _sdKeep(n);
+}
+async function sdPull(n){var r=await _sdMutate(n,function(){return null;});if(r.ok&&r.row)sdRemote(n,r.row);return r.ok;}
+async function sdLoad(n){
+  var D=SD[n],r=await _sdMutate(n,function(){return null;});
+  if(!r.ok){clearTimeout(D.retry);D.retry=setTimeout(function(){sdLoad(n);},8000);return;}
+  var rem=r.items,kept=null;try{kept=JSON.parse(localStorage.getItem('tgk_sd_'+n)||'null');}catch(e){}
+  var cur=_sdGet(n),m,moved=0;
+  if(kept&&kept.mine)m=_sdMerge(kept.base||{},kept.mine,rem);
+  else if(n==='cart'){
+    m=Object.assign({},rem);var first=true;try{first=!localStorage.getItem('tgk_po_cart_shared');}catch(e){}
+    if(first)Object.keys(cur).forEach(function(k){if(!(k in m)){m[k]=cur[k];if(k.slice(0,2)==='l|')moved++;}});
+  }else m=_sdMerge({},cur,rem);
+  D.base=rem;D.stamp=r.row&&r.row.updated_at;_sdMeta(n,r.row);D.ready=true;_sdSet(n,m);
+  if(n==='cart')try{localStorage.setItem('tgk_po_cart_shared','1');}catch(e){}
+  if(!_sdSame(m,rem))await sdPush(n);
+  if(moved)toast(moved+' line'+(moved===1?'':'s')+' from this browser\u2019s PO cart moved into the cart everyone shares',7000);
+  _sdShow(n);
+}
+function woSync(){var D=SD.wo;if(D.ready&&!_sdSame(_sdGet('wo'),D.base)){sdPush('wo');}}
+// take a build off the shared list BEFORE packing it, so the same line can never be packed twice. false = somebody else already did it
+async function woClaim(pn,qty){
+  var k='b|'+pn,had=0,seen=true;if(!SD.wo.ready)return {ok:true,had:0};
+  if(!await sdPush('wo')){toast('The work order could not be checked with the server. Nothing was packed: try again in a moment.',7000);return null;}
+  var r=await _sdMutate('wo',function(rem){if(!rem[k]){seen=false;return null;}seen=true;had=rem[k].q;var o=Object.assign({},rem),left=had-qty;if(left>0)o[k]={q:left};else delete o[k];return o;});
+  if(!r.ok){toast('The work order could not be checked with the server. Nothing was packed: try again in a moment.',7000);return null;}
+  SD.wo.base=r.items;_sdSet('wo',r.items);_sdKeep('wo');
+  if(!seen){toast(escHtml(dispSku(pn))+' was already packed or taken off by someone else',7000);render();return null;}
+  return {ok:true,had:had};
+}
+async function woUnclaim(pn,back){
+  if(!(back>0))return;
+  if(!SD.wo.ready)return;
+  S.workOrderBuilds[pn]=(parseInt(S.workOrderBuilds[pn])||0)+back;await sdPush('wo');render();
+}
+function woSavedText(){
+  var D=SD.wo,m=D.meta;if(!D.ready)return 'Not saved yet';if(!_sdSame(_sdGet('wo'),D.base))return 'Saving\u2026';if(!m||!m.at||!Object.keys(D.base).length)return 'Saved for everyone';
+  var f=function(x){try{return new Date(x).toLocaleString('en-US',{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});}catch(e){return '';}},who=function(x){return x?' by '+String(x).split('@')[0]:'';};
+  return 'Saved for everyone \u00b7 started '+f(m.started||m.at)+who(m.startedBy);
+}
+function woOpenOrStart(){if(Object.keys(S.workOrderBuilds||{}).length){S.workOrderMode=true;render();}else startWorkOrder();}
+function woStartOver(){
+  if(Object.keys(S.workOrderBuilds||{}).length&&!confirm('Replace this work order with a new one from today\u2019s orders and stock?\n\nAny quantities you changed, and builds not packed yet, are recalculated. Everyone sees the new list.'))return;
+  startWorkOrder();
+}
+window.woOpenOrStart=woOpenOrStart;window.woStartOver=woStartOver;
+
+/* ================= [v23.261] FREIGHT AND DUTIES IN PART COST =================
+   What a PO cost to bring in (its Freight + Duties amount plus any shipping lines) is spread over its goods by value. A part's landed cost is its cost on file plus
+   the average freight per unit over the POs received in the last 12 months that have freight entered. It is worked out live and nothing is written to the part:
+   correcting a PO corrects the cost, and what a vendor is paid (cost on file, price breaks, new POs) stays the vendor's price. */
+var _frMemo=null,_frBusy=false;
+function poFreightTotal(po){var t=Number(po&&po.freight_cost)||0;((S.poLines||{})[po.id]||[]).forEach(function(l){if(isShippingLine(l))t+=(Number(l.qty_ordered)||0)*(Number(l.unit_cost)||0);});return t;}
+function _frMap(){
+  if(_frMemo&&_frMemo.p===S.purchases&&Date.now()-_frMemo.t<4000)return _frMemo.m;
+  var acc={},cut=new Date(Date.now()-365*86400000).toISOString().slice(0,10);_frBusy=true;
+  try{(S.purchases||[]).forEach(function(po){
+    if(['Draft','Cancelled','Lost'].indexOf(po.status)>=0||String(po.order_date||'')<cut)return;
+    var fr=poFreightTotal(po);if(!(fr>0))return;
+    var L=((S.poLines||{})[po.id]||[]).filter(function(l){return l.pn&&!isShippingLine(l);}),goods=L.reduce(function(t,l){return t+(Number(l.qty_ordered)||0)*(Number(l.unit_cost)||0);},0);if(!(goods>0))return;
+    L.forEach(function(l){
+      var got=Number(l.qty_received)||0,per=(Number(l.unit_cost)||0)*fr/goods;if(!(got>0)||!(per>0))return;
+      var add=function(pn,q,c){var a=acc[pn]||(acc[pn]={q:0,c:0,n:0});a.q+=q;a.c+=q*c;a.n++;},kit=kitResolve(l.pn);
+      if(kit&&kit.items.length){var sh=kitShares(l.pn,kit);kit.items.forEach(function(i){add(i.pn,got*i.qty,per*(sh[i.pn]||0)/i.qty);});}
+      else add((_canonItem(l.pn)||{}).pn||l.pn,got,per);
+    });
+  });}finally{_frBusy=false;}
+  var m={};Object.keys(acc).forEach(function(k){m[k]={per:Math.round(acc[k].c/acc[k].q*10000)/10000,pos:acc[k].n};});
+  _frMemo={p:S.purchases,t:Date.now(),m:m};return m;
+}
+function freightPerUnit(pn){if(_frBusy)return 0;try{var x=_frMap()[pn];return x?x.per:0;}catch(e){console.warn('[freight]',e&&e.message);return 0;}}
+function freightClear(){_frMemo=null;_clearBomCostCache();}
+
+/* ================= [v23.261] ORDER AHEAD: build-to-order parts that will run out =================
+   A build-to-order part is bought only when a finished good needs it, so nothing warned when a long-lead one would run out before a new order could arrive.
+   Weeks left = (on hand + free units inside finished goods + on order - promised) / weekly use. Flagged when that is under the lead time. It is a warning only: the reorder list keeps its rule. */
+function _embFree(pn,d){var t=0;if((d||0)>6)return 0;_parentsOfItem(pn).forEach(function(r){var P=asmByPn(r.parent);if(!P||P.discontinued||isDev(P)||P.pn===pn)return;t+=(Math.max(0,(Number(P.total_on_hand)||0)-(asmOpenNeed(P.pn)||0))+_embFree(P.pn,(d||0)+1))*r.qty;});return t;}
+function btoAheadRow(p){
+  if(!p||!p.build_to_order||p.discontinued||isDev(p)||kitRole(p.pn)==='component'||isNonRawSupplyItem('part',p.category,p.description,p.pn))return null;
+  var use=0;_parentsOfItem(p.pn).forEach(function(r){var P=asmByPn(r.parent);if(!P||P.discontinued||isDev(P))return;use+=(asmAvgWk(P)||0)*r.qty;});
+  use+=forecastRate(p.pn)?forecastRate(p.pn).f:0;if(!(use>=0.1))return null;
+  var lt=ltWeeks(p),oh=Number(p.total_unpckgd)||0,oo=openOrderedQty(p.pn)||0,due=(openOrderDemand(p.pn)||0)+(openDemandViaBuilds(p.pn)||0)+boReserved(p.pn),emb=_embFree(p.pn),free=oh+emb+oo-due,left=free/use;
+  if(left>=lt)return null;
+  var q=Math.ceil(use*(lt+(S.buildCoverage||4))-free),moq=Number(p.moq)||0,mu=Number(p.order_multiple)||0;q=Math.max(1,q,moq);if(mu>0)q=Math.ceil(q/mu)*mu;
+  return {p:p,use:use,lt:lt,oh:oh,oo:oo,due:due,left:Math.max(0,left),q:q,inCart:!!(S.poCart||[]).find(function(c){return c.pn===p.pn;})};
+}
+function btoAhead(){if(!S.calc)computeDemand();if(!S._partIdx||!S._asmIdx)buildLookupMaps();return (S.parts||[]).map(function(p){try{return btoAheadRow(p);}catch(e){return null;}}).filter(Boolean).sort(function(a,b){return (a.left-a.lt)-(b.left-b.lt);});}
+function openBtoAhead(){
+  var ov=document.getElementById('bto-ov');if(ov)ov.remove();var L=btoAhead();
+  ov=document.createElement('div');ov.id='bto-ov';ov.className='ov';ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:9000;display:flex;align-items:flex-start;justify-content:center;padding:24px 12px;overflow:auto';ov.onclick=function(e){if(e.target===ov)ov.remove();};
+  var wk=function(x){return x<1?'under 1 week':(Math.round(x*10)/10)+' weeks';};
+  ov.innerHTML='<div style="background:var(--bg2);border:1px solid var(--border);border-radius:var(--r);width:min(760px,100%);box-shadow:0 12px 40px rgba(0,0,0,.4)">'
+    +'<div style="padding:14px 18px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:10px"><b style="font-size:var(--t-lg)">Order ahead</b><span class="t3s">'+L.length+' build-to-order part'+(L.length===1?'':'s')+'</span><button class="btn btn-sm" style="margin-left:auto" onclick="document.getElementById(\'bto-ov\').remove()">Close</button></div>'
+    +'<div style="padding:12px 18px;color:var(--text2);font-size:var(--t-sm)">At the current pace these run out before a new order could arrive. They are not on the reorder list because they are bought only when a finished good needs them.</div>'
+    +(L.length?L.map(function(r){return '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 18px;border-top:1px solid var(--border)"><div style="flex:1;min-width:220px"><b class="pn" style="color:var(--teal)">'+escHtml(dispPn(r.p))+'</b> <span class="t3s">'+escHtml(r.p.description||'')+'</span>'
+      +'<div style="font-size:var(--t-sm);margin-top:3px"><b style="color:var(--red)">'+wk(r.left)+' left</b>, takes '+r.lt+' weeks to get</div><div class="t3s" style="margin-top:2px">'+r.oh+' on hand \u00b7 '+(Math.round(r.due*10)/10)+' promised \u00b7 '+r.oo+' on order \u00b7 uses about '+(Math.round(r.use*10)/10)+' a week \u00b7 '+escHtml(r.p.vendor||'no vendor')+'</div></div>'
+      +(r.inCart?'<span class="pill pill-teal">In the cart</span>':'<button class="btn btn-teal btn-sm" data-pn="'+escHtml(r.p.pn)+'" data-q="'+r.q+'" onclick="addToCart(this.dataset.pn,+this.dataset.q);openBtoAhead()">Add '+r.q+' to cart</button>')+'</div>';}).join(''):'<div class="section-empty">Nothing to order ahead right now.</div>')+'</div>';
+  document.body.appendChild(ov);
+}
+window.openBtoAhead=openBtoAhead;window.btoAhead=btoAhead;
+
+/* [v23.261] Order Missing Parts: what a build still needs, down through every subassembly, after stock, other orders' claims and what is already on a PO */
+function buildShortages(pn,want){
+  if(!S.calc)computeDemand();
+  var gross=function(n){var g={};if(n>0){var pl=planBuild(pn,n);pl.moves.forEach(function(m){if(m.kind==='part'&&m.delta<0)g[m.rec.pn]=(g[m.rec.pn]||0)-m.delta;});g.__un=pl.short.filter(function(s){return !partByPn(s.pn)&&!_bpFind(s.pn).rec;});}return g;};
+  var need=gross(want),own=gross(Math.min(want,asmUnmetBuild(pn))),un=need.__un||[],rows=[];
+  Object.keys(need).forEach(function(k){
+    if(k==='__un')return;var p=partByPn(k),n=need[k],oh=Number(p.total_unpckgd)||0,oo=openOrderedQty(k)||0;
+    var others=Math.max(0,(openOrderDemand(k)||0)+(openDemandViaBuilds(k)||0)+boReserved(k)-(own[k]||0)),lack=Math.max(0,n+others-oh);
+    if(!(lack>0))return;
+    var net=Math.min(n,Math.max(0,lack-oo)),q=0;if(net>0){q=Math.max(Math.ceil(net-1e-9),Number(p.moq)||0);var mu=Number(p.order_multiple)||0;if(mu>0)q=Math.ceil(q/mu)*mu;}
+    rows.push({p:p,pn:k,need:n,oh:oh,oo:oo,net:net,q:q});
+  });
+  return {rows:rows,unknown:un};
+}
+
 function startWorkOrder(){
   if(!S._partIdx||!S._asmIdx)buildLookupMaps();
   S._usedByIdx=null; S._derivedRateCache=null;   // rebuilt per work order; stock/BOMs may have moved
@@ -33517,13 +33715,17 @@ function createPickedWorkOrder(){
       if(el)q=parseInt(el.value)||1;}
     builds[pn]=Math.max(1,q);
   });
-  S.workOrderBuilds=builds;S.workOrderSplit={};S.workOrderMode=true;
+  var _open=Object.keys(S.workOrderBuilds||{}).length;   // [v23.261] one shared work order: picks join the one that is open
+  if(_open&&!confirm('There is an open work order with '+_open+' build'+(_open===1?'':'s')+'.\n\nOK = add these '+picks.length+' to it (a build already on it takes the quantity picked here)\nCancel = stop'))return;
+  if(!_open)S.workOrderSplit={};
+  S.workOrderBuilds=Object.assign({},_open?S.workOrderBuilds:{},builds);S.workOrderMode=true;S.woPick={};
   render();
 }
 window.woPickToggle=woPickToggle;window.woPickAll=woPickAll;window.woPickClear=woPickClear;window.createPickedWorkOrder=createPickedWorkOrder;
 
 function consolidateComponents(builds){
-  const comps={};
+  const comps={},making={};   // [v23.261] what this same work order builds counts as covered: it is packed first
+  builds.forEach(function(b){const a=asmByPn(b.pn),k=a?a.pn:b.pn;making[k]=(making[k]||0)+b.qty;});
   for(const{pn,qty}of builds){
     const bom=bomsEff()[pn]||[];
     for(const line of bom){
@@ -33532,12 +33734,12 @@ function consolidateComponents(builds){
         const part=partByPn(line.child_pn);
         const sub=asmByPn(line.child_pn);
         const item=part||sub;
-        comps[line.child_pn]={pn:line.child_pn,dispPn:item?dispPn(item):line.child_pn,desc:item?.description||'',bin:part?.location||'',have:part?(part.total_unpckgd||0):(sub?.total_on_hand||0),need:0,isSub:!!sub};
+        comps[line.child_pn]={pn:line.child_pn,dispPn:item?dispPn(item):line.child_pn,desc:item?.description||'',bin:part?.location||'',have:part?(part.total_unpckgd||0):(sub?.total_on_hand||0),need:0,isSub:!!sub&&!part,making:(sub&&!part)?(making[sub.pn]||0):0,isPkg:_bpIsPkg(line,!!sub&&!part,part)};
       }
       comps[line.child_pn].need+=need;
     }
   }
-  return Object.values(comps).map(c=>({...c,short:Math.max(0,c.need-c.have)}))
+  return Object.values(comps).map(c=>({...c,short:Math.max(0,c.need-c.have-(c.making||0))}))
     .sort((a,b)=>b.short-a.short||a.bin.localeCompare(b.bin)||a.dispPn.localeCompare(b.dispPn));
 }
 
@@ -33626,9 +33828,10 @@ function groupWorkOrderBuilds(builds){
 window.groupWorkOrderBuilds=groupWorkOrderBuilds;
 
 function renderWorkOrder(){
+  woSync();
   const builds=sortWorkOrderBuilds(Object.entries(S.workOrderBuilds||{}).map(([pn,qty])=>({pn,qty:parseInt(qty)||1})));
   const components=consolidateComponents(builds);
-  const totalShort=components.filter(c=>c.short>0).length;
+  const totalShort=components.filter(c=>c.short>0).length,realShort=components.filter(c=>c.short>0&&!c.isPkg).length;   // packaging never stops a build
   const today=new Date().toLocaleDateString('en-US',{weekday:'short',month:'short',day:'numeric'});
 
   return `
@@ -33636,10 +33839,12 @@ function renderWorkOrder(){
     <button class="btn btn-sm" onclick="S.workOrderMode=false;render()"><span class="ic ic-arrow-back"></span>Production</button>
     <div style="flex:1">
       <div style="font-size:var(--t-lg);font-weight:700;color:var(--text)"><span class="ic ic-clipboard"></span>Work Order — ${today}</div>
-      <div class="t3s">${builds.length} assemblies · ${components.length} unique components${totalShort>0?` · <span style="color:var(--red)">${totalShort} shortages</span>`:' · all components available'}</div>
+      <div class="t3s">${builds.length} assemblies · ${components.length} unique components${totalShort>0?` · <span style="color:var(--red)">${totalShort} shortage${totalShort===1?'':'s'}</span>`:' · all components available'}</div>
+      <div class="t3xs" id="wo-saved" style="margin-top:2px">${builds.length?escHtml(woSavedText()):''}</div>
     </div>
+    <button class="btn btn-sm" onclick="woStartOver()" title="Work out a new list from today's orders and stock"><span class="ic ic-refresh"></span>New from today</button>
     <button class="btn btn-sm" onclick="woAddAssembly()" title="Add an assembly to this work order">+ Add Assembly</button>
-    ${totalShort===0&&builds.length>0?`<button class="btn btn-primary" onclick="woPackAll()"><span class="ic ic-wrench"></span>Pack All</button>`:''}
+    ${realShort===0&&builds.length>0?`<button class="btn btn-primary" onclick="woPackAll()"><span class="ic ic-wrench"></span>Pack All</button>`:''}
     <button class="btn btn-sm" style="color:var(--teal);border-color:rgba(13,148,136,.3)" onclick="printWorkOrder()"><span class="ic ic-doc"></span>Print Sheet</button>
   </div>
 
@@ -33689,7 +33894,7 @@ function renderWorkOrder(){
         <td style="font-size:var(--t-xs);color:var(--text2);max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(c.desc)}</td>
         <td style="font-size:var(--t-xs);font-family:var(--mono);color:var(--text3)">${c.bin||'—'}</td>
         <td class="money-neutral" style="font-weight:700">${c.need}</td>
-        <td class="money" style="color:${c.have>=c.need?'var(--green)':'var(--red)'};font-weight:700">${c.have}</td>
+        <td class="money" style="color:${c.short<=0?'var(--green)':'var(--red)'};font-weight:700">${c.have}${c.making?`<div style="font-size:var(--t-xs);font-weight:600;color:var(--orange);white-space:nowrap">+${c.making} built here</div>`:''}</td>
         <td class="money" style="color:${c.short>0?'var(--red)':'var(--text3)'};font-weight:700">${c.short||'—'}</td>
       </tr>`).join('')}
       </tbody></table>
@@ -33715,9 +33920,9 @@ function woAddAssembly(){
 }
 
 function woClearAll(){
-  if(!confirm('Clear all assemblies from this work order?'))return;
-  S.workOrderBuilds={};
-  render();
+  if(!confirm('Clear all assemblies from this work order? It is cleared for everyone.'))return;
+  S.workOrderBuilds={};S.workOrderSplit={};
+  woSync();render();
 }
 
 async function woPackRow(pn, asmId){
@@ -33726,15 +33931,16 @@ async function woPackRow(pn, asmId){
   if(qty<1){toast('Enter a qty >= 1');return;}
   const asm=S.assemblies.find(a=>a.id===asmId);
   if(!asm){toast('Assembly not found');return;}
-  if(!await packUnits(pn, asmId, false, qty))return;   // [v23.233] cancelled or failed: the row stays
-  if(S.workOrderBuilds[pn]){
-    delete S.workOrderBuilds[pn];
-    if(Object.keys(S.workOrderBuilds).length===0){
-      S.workOrderMode=false;
-    }
+  if(S._woBusy)return;S._woBusy=true;
+  try{
+    const had=parseInt(S.workOrderBuilds[pn])||0,cl=await woClaim(pn,qty);if(!cl)return;   // [v23.261] off the shared list first
+    if(!SD.wo.ready){if(had>qty)S.workOrderBuilds[pn]=had-qty;else delete S.workOrderBuilds[pn];}
+    if(!await packUnits(pn, asmId, false, qty)){if(SD.wo.ready)await woUnclaim(pn,Math.min(qty,cl.had));else{S.workOrderBuilds[pn]=had;render();}return;}   // cancelled or failed: the row comes back
+    const left=parseInt(S.workOrderBuilds[pn])||0;
+    if(!Object.keys(S.workOrderBuilds).length)S.workOrderMode=false;
     render();
-    toast('\u2713 Packed '+qty+'\u00d7 '+dispSku(pn));
-  }
+    toast('\u2713 Packed '+qty+'\u00d7 '+dispSku(pn)+(left?' \u2014 '+left+' still on the work order':''));
+  }finally{S._woBusy=false;}
 }
 
 async function woPackAll(){
@@ -33745,8 +33951,10 @@ async function woPackAll(){
   let left=builds.length;
   for(const{pn,qty}of builds){
     const asm=asmByPn(pn);
-    if(!asm||!await packUnits(pn,asm.id,false,qty))break;
-    delete S.workOrderBuilds[pn];left--;
+    if(!asm)break;
+    const cl=await woClaim(pn,qty);if(!cl)break;   // [v23.261] off the shared list first, so nobody else packs it too
+    if(!await packUnits(pn,asm.id,false,qty)){await woUnclaim(pn,Math.min(qty,cl.had));break;}
+    if(!SD.wo.ready)delete S.workOrderBuilds[pn];left--;
   }
   if(left){await refreshSales();render();toast('Stopped: '+left+' build'+(left===1?'':'s')+' still on the work order',6000);return;}
   S.workOrderMode=false;
@@ -34174,17 +34382,18 @@ async function packPlanned(pn,asmId,qty){
   fakeInput.remove();
 }
 
-async function orderShortages(pn,want){
-  const b=buildability(pn);
-  const shorts=b.checks.map(c=>({...c,short:Math.max(0,c.need*want-c.avail)})).filter(c=>c.short>0&&!c.isSub); // subassemblies are built, not purchased
-  if(!shorts.length){toast('No purchasable shortages for this quantity — check Build Sub buttons for subassembly gaps');return;}
-  if(!confirm('Create '+shorts.length+' draft PO(s) for missing components?'))return;
-  const pm={};S.parts.forEach(p=>pm[p.pn]=p);
-  for(const c of shorts){
-    const part=pm[c.pn];
-    await createPOFromSuggestion(c.pn,part?.vendor||'TBD',c.short,part?.unit_cost||0,part?.description||'');
-  }
-  toast(shorts.length+' draft POs created for shortages');
+async function orderShortages(pn,want){   // [v23.261] to the PO cart: one PO per vendor, minimums, price breaks and backup vendors apply there
+  const R=buildShortages(pn,want),buy=R.rows.filter(r=>r.q>0),onPo=R.rows.filter(r=>!(r.q>0));
+  const li=(r,t)=>'  '+dispSku(r.pn)+t;
+  const poTxt=onPo.length?'\n\nAlready on a PO, not ordered again:\n'+onPo.slice(0,10).map(r=>li(r,' ('+r.oo+' coming)')).join('\n')+(onPo.length>10?'\n  and '+(onPo.length-10)+' more':''):'';
+  const unTxt=R.unknown.length?'\n\nNot in Parts, order by hand:\n'+R.unknown.map(u=>'  '+u.pn+' x '+u.short).join('\n'):'';
+  if(!buy.length){if(onPo.length||R.unknown.length)alert('Nothing to order for '+want+' x '+dispSku(pn)+'.'+poTxt+unTxt);else toast('Nothing is missing for '+want+' x '+dispSku(pn));return;}
+  if(!confirm('Missing for '+want+' x '+dispSku(pn)+':\n\n'+buy.slice(0,15).map(r=>li(r,' \u2014 order '+r.q+(r.q>r.net?' (needs '+(Math.round(r.net*100)/100)+', minimum order)':''))).join('\n')+(buy.length>15?'\n  and '+(buy.length-15)+' more':'')+poTxt+unTxt+'\n\nOK = put '+(buy.length===1?'it':'them')+' in the PO cart'))return;
+  let n=0;
+  buy.forEach(r=>{const ex=S.poCart.find(c=>c.pn===r.pn);if(ex){if((Number(ex.qty)||0)<r.q){ex.qty=r.q;ex.unitCost=costForQty(r.p,r.q);n++;}}else{S.poCart.push({pn:r.pn,qty:r.q,unitCost:costForQty(r.p,r.q)});n++;}});
+  try{kitCartNormalize();}catch(_e){}
+  saveCart();render();openCart();
+  toast(n?n+' part'+(n===1?'':'s')+' added to the PO cart':'Those parts are already in the cart');
 }
 
 // ---- Batch (lot) tracking -------------------------------------------------
@@ -44489,7 +44698,7 @@ function renderCartPanel(){
       var uc=ex?ex.unitCost||0:0;
       var ts=body.querySelector('.cart-item-total[data-pn="'+pn+'"]');
       if(ts)ts.textContent='$'+(qv*uc).toFixed(2);
-      recalcTotal();updateCartBadge();
+      recalcTotal();updateCartBadge();saveCart();
     } else if(role==='price'&&pn){
       var pv=parseFloat(inp.value)||0;
       var ex2=S.poCart.find(function(c){return c.pn===pn;});
@@ -44497,11 +44706,11 @@ function renderCartPanel(){
       var qty2=ex2?ex2.qty:1;
       var ts2=body.querySelector('.cart-item-total[data-pn="'+pn+'"]');
       if(ts2)ts2.textContent='$'+(qty2*pv).toFixed(2);
-      recalcTotal();
+      recalcTotal();saveCart();
     } else if(role==='shipping'&&vendor){
       if(!S.poCartShipping)S.poCartShipping={};
       S.poCartShipping[vendor]=parseFloat(inp.value)||0;
-      recalcTotal();
+      recalcTotal();saveCart();
     }
   };
 
@@ -45082,7 +45291,7 @@ function printPriceList(){
         if(loader)loader.style.display='none';
         if(app)app.style.display='';
         try{computeDemand();}catch(e){console.error('computeDemand:',e);}
-        try{loadCart();}catch(e){console.error('loadCart:',e);} // restore PO cart from previous session
+        try{loadCart();sdLoad('cart');sdLoad('wo');}catch(e){console.error('loadCart:',e);} // [v23.261] the PO cart and the work order are shared: settings po_cart / open_work_order
         // Loaded at boot, not lazily on first visit to the queue page - the per-line "Drop Ship"
         // button on the Sales page also needs this to show saved vendor info immediately, and
         // that's the far more common entry point than the dedicated queue page.
@@ -45760,6 +45969,7 @@ function _workflowAlerts() {
     var _dg = dataGapRows(), _dgLead = _dg.filter(function (r) { return r.miss.indexOf('lead') >= 0; }).length;
     if (_dgLead) alerts.push({ level: 'yellow', icon: '\u2610', text: _dgLead + ' part' + (_dgLead !== 1 ? 's have' : ' has') + ' no lead time - planning dates will be guesses', nav: "S._dgFilter='lead';nav('dataintegrity')", lbl: 'Fill in' });
   } catch (_e) {}
+  try{var _ba=btoAhead();if(_ba.length)alerts.push({level:'orange',icon:'\u23f3',text:_ba.length+' build-to-order part'+(_ba.length!==1?'s':'')+' will run out before a new order could arrive: '+_ba.slice(0,3).map(function(r){return escHtml(dispPn(r.p));}).join(', ')+(_ba.length>3?'\u2026':''),nav:'openBtoAhead()',lbl:'Order ahead'});}catch(_e){console.warn('[bto]',_e&&_e.message);}
   var _pfc = poFollowCounts();
   var overduePOs = _pfc.list.filter(function(f) { return f.state === 'overdue'; });
   if (_pfc.due) {
@@ -47011,6 +47221,7 @@ function poBuildToCart(){
     else{S.poCart.push({pn:l.pn,qty:l.orderQty,unitCost:l.unitCost});}
   });
   if(!S.poCartShipping)S.poCartShipping={};
+  saveCart();
   toast('\u2713 '+toAdd.length+' lines added to PO Cart');
   renderCartPanel();
   render();
