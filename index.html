@@ -713,7 +713,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.268';
+const TGK_ERP_VERSION = 'v23.269';
 const TGK_ERP_BUILD_DATE = '2026-12-28';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -1015,11 +1015,13 @@ function computeDemand(){
 }
 
 function avgWk(p){
+  const _ap=apItem(p);if(_ap)return _ap.rate;
   const c=S.calc&&S.calc.part&&S.calc.part[p.pn];
   if(c&&(c.wk12>0||c.wk4>0))return c.wk12>0?c.wk12:c.wk4;
   return p.avg_sales_wk||0; // fallback: imported value (no recent sales)
 }
 function avgWk4(p){
+  const _ap=apItem(p);if(_ap)return _ap.r4;
   const c=S.calc&&S.calc.part&&S.calc.part[p.pn];
   return c?c.wk4:0;
 }
@@ -1134,7 +1136,7 @@ function fcRunAll(rows,now,weeks){
     var r=fcFit(yr,yc,e,FC_H);r.units=tot;by[k]=r;agg.skus++;agg.methods[r.method]=(agg.methods[r.method]||0)+1;
     if(r.hold){agg.tested++;agg.hAct+=r.hold.act;agg.hChosen+=r.hold.chosen;agg.hAvg12+=r.hold.avg12;agg.hCombo+=r.hold.combo;}
   });
-  return {by:by,agg:agg,built:(now||new Date()).toISOString()};
+  return {by:by,agg:agg,built:(now||new Date()).toISOString(),ser:b.ser,start:b.start,weeks:b.weeks};
 }
 function forecastMode(){var m=S.settings&&S.settings.forecast_mode;if(m==='off'||m==='smart'||m==='all')return m;return(S.settings&&S.settings.forecast_engine==='off')?'off':'smart';}
 function forecastUses(r){ // does the forecast apply to this item in the current mode?
@@ -1408,7 +1410,222 @@ function eventSwitch(id){ // an event's own on/off is the Holiday Planner's flag
 function _evFmtDay(ms){return new Date(ms).toLocaleDateString('en-US',{month:'short',day:'numeric',timeZone:'UTC'});}
 // [/v23.38 PLANNING]
 function ltWeeks(p){var _f=(typeof PV!=='undefined')?pvFallback(p,1):null;if(_f)return pvLead(_f);return(p&&p.lead_time_weeks>0)?p.lead_time_weeks:2;} // default 2wk; manual entry always wins
+/* ================= [v23.269] AUTO MIN / MAX / SAFETY =================
+   Min, Max and Safety used to be typed (or suggested) once and then stay put while sales moved. Now they are worked out from the sales history every time the forecast is built:
+     use      = blended weekly use of the part (last 4, 12 and 26 weeks) from every sale, through every level of the parts lists. Black Friday weeks are taken out first.
+     Safety   = how far past forecasts for THIS part missed over its lead time (only 1 time in 20 was worse). Counted once: Min already includes it.
+     Min      = use x (lead time + 1 week) + Safety: reorder when stock + on order falls to it.
+     Max      = Min + the weeks you are buying for.
+   Built units count as stock (up to what that product will sell in the window) instead of hiding the part's demand.
+   Black Friday: last year's extra units, scaled by growth, are added while the lead time reaches the event. (With Events switched on, the Holiday Planner's figure is used instead.)
+   Big changes wait in a review list. Until somebody decides, the HIGHER of the old and the new number is used. A part can be locked to its own numbers. Build-to-order parts and kits are not touched.
+   Settings row minmax_auto = {on, lock:{partId:1}}. Approving a number writes it to parts.min_qty / max_qty / safety_stock. */
+function apCfg(){var c=S.settings&&S.settings.minmax_auto;if(typeof c==='string'){try{c=JSON.parse(c);}catch(e){c=null;}}return c||{};}
+function apOn(){return apCfg().on!==false;}
+function apLocked(p){return !!(p&&(apCfg().lock||{})[p.id]);}
+async function apSave(fn){   // read, change, write: two people locking parts at the same time do not undo each other
+  var cur=apCfg();
+  try{var r=await db.from('settings').select('value').eq('key','minmax_auto').maybeSingle();if(r&&r.error)throw r.error;if(r&&r.data&&r.data.value)cur=typeof r.data.value==='string'?JSON.parse(r.data.value):r.data.value;}
+  catch(e){toast('Could not read the Min / Max settings: '+escHtml((e&&e.message)||String(e)),7000);return false;}
+  var nx=JSON.parse(JSON.stringify(cur||{}));fn(nx);
+  var w=await db.from('settings').upsert({key:'minmax_auto',value:nx},{onConflict:'key'});
+  if(w&&w.error){toast('Not saved: '+escHtml(w.error.message),7000);return false;}
+  S.settings=Object.assign({},S.settings,{minmax_auto:nx});return true;
+}
+function apR(y,k){var n=Math.min(k,y.length);if(!n)return 0;var s=0;for(var i=y.length-n;i<y.length;i++)s+=y[i];return s/n;}
+function apBlend(y){return 0.25*apR(y,4)+0.5*apR(y,12)+0.25*apR(y,26);}
+function apPlan(){
+  var F=S._fc;if(!F||!F.ser||!apOn())return null;
+  var kits=S.settings&&S.settings.purchase_kits,c=S._ap;
+  if(c&&c.F===F&&c.boms===S.boms&&c.kits===kits&&c.nA===S.assemblies.length)return c;
+  var E=bomsEff(),W=7*86400000,ev=[],bf=[],N=F.weeks,i,y0=new Date(F.start).getUTCFullYear();
+  for(i=0;i<N;i++)ev.push(false);
+  for(var y=y0;y<=y0+3;y++){var ix=Math.round((_evBF(y).start.getTime()-F.start)/W);if(ix>=0&&ix<N){ev[ix]=true;if(ix+1<N)ev[ix+1]=true;bf.push(ix);}}
+  var nb=null;for(y=y0;y<=y0+4&&nb===null;y++){var ws=(_evBF(y).start.getTime()-(F.start+N*W))/W;if(ws>=0)nb=ws;}   // weeks until the next one
+  var ex={};
+  function explode(pn){   // {leaf part: units, and every assembly on the way}
+    if(ex[pn])return ex[pn];
+    var out={p:{},a:{}};ex[pn]=out;
+    (function walk(k,m,path){
+      if(path.length>9||path.indexOf(k)>=0)return;
+      out.a[k]=(out.a[k]||0)+m;
+      (E[k]||[]).forEach(function(b){
+        var q=(Number(b.qty)||0)*m;if(!q)return;
+        var it=_canonItem(b.child_pn),ck=(it&&it.pn)||b.child_pn;
+        if(asmByPn(ck))walk(ck,q,path.concat(k));else out.p[ck]=(out.p[ck]||0)+q;
+      });
+    })(pn,1,[]);
+    return out;
+  }
+  var Y={},Ya={};
+  function add(T,k,s,m){var a=T[k]||(T[k]=new Array(N).fill(0));for(var j=0;j<N;j++)if(s[j])a[j]+=s[j]*m;}
+  Object.keys(F.ser).forEach(function(k){
+    var a=asmByPn(k),s=F.ser[k];
+    if(!a){add(Y,k,s,1);return;}
+    if(isDev(a))return;
+    var x=explode(k);Object.keys(x.p).forEach(function(c2){add(Y,c2,s,x.p[c2]);});Object.keys(x.a).forEach(function(c2){add(Ya,c2,s,x.a[c2]);});
+  });
+  var par={};S.assemblies.forEach(function(a){if(a.discontinued||isDev(a))return;var x=explode(a.pn);Object.keys(x.p).forEach(function(k){(par[k]=par[k]||[]).push([a,x.p[k]]);});});
+  S._ap={F:F,boms:S.boms,kits:kits,nA:S.assemblies.length,Y:Y,Ya:Ya,par:par,ev:ev,bf:bf,nb:nb,it:{},ra:{}};
+  return S._ap;
+}
+function apAsmRate(P,pn){if(P.ra[pn]!==undefined)return P.ra[pn];var y=P.Ya[pn];return (P.ra[pn]=y?apBlend(fcClean(y,P.ev)):0);}
+/* the worked-out numbers for a part, or null (build-to-order, no use in 26 weeks, forecast still loading, switched off) */
+function apItem(p){
+  if(!p||!p.pn||p.build_to_order||p.discontinued)return null;
+  var P=apPlan();if(!P)return null;
+  var L=ltWeeks(p),k=p.pn+'|'+L,h=P.it[k];if(h!==undefined)return h;
+  var y=P.Y[p.pn];if(!y||!(apR(y,26)>0))return (P.it[k]=null);
+  var f=0;while(f<y.length&&!(y[f]>0))f++;
+  var raw=y.slice(f),ev=P.ev.slice(f),c=fcClean(raw,ev);if(c.length<4){var pad=4-c.length;while(pad-->0){c.unshift(0);raw.unshift(0);ev.unshift(false);}}
+  var r=apBlend(c),n=Math.ceil(L)+1,er=[],t,j;
+  for(t=Math.max(13,c.length-52);t<=c.length-n;t++){var u=0;for(j=t;j<t+n;j++)u+=c[j];er.push(u-n*apBlend(c.slice(0,t)));}
+  var saf=er.length>=8?Math.max(0,fcQuantile(er,0.95)):1.98*Math.sqrt(Math.max(r,0.01)*n),lift=0;
+  for(j=P.bf.length-1;j>=0;j--){var b=P.bf[j]-f;if(b<8||b+1>=raw.length)continue;var bs=apBlend(c.slice(0,b));lift=Math.max(0,raw[b]+raw[b+1]-2*bs)*Math.min(2.5,Math.max(1,r/Math.max(bs,0.2)));break;}
+  return (P.it[k]={rate:r,r4:apR(c,4),r12:apR(c,12),r26:apR(c,26),saf:Math.ceil(saf),L:L,lift:Math.ceil(lift),nb:P.nb,weeks:c.length,few:er.length<8});
+}
+function apEvent(p,a,H){return evTargetsOn()?evUplift(p.pn,H):(a.nb!==null&&a.nb<=H?a.lift:0);}
+function apAuto(p,a){   // {min,max,saf} from sales
+  var fw=S.forecastWeeks||8,mn=Math.ceil(a.rate*(a.L+1)+a.saf+apEvent(p,a,a.L+1)),up=Math.ceil(a.rate*(a.L+1+fw)+a.saf+apEvent(p,a,a.L+1+fw));
+  return {min:mn,up:Math.max(up,mn+1),max:Math.max(up,mn+Math.max(1,Number(p.moq)||0)),saf:a.saf};
+}
+/* which numbers are in use: 'auto', 'review' (a big change is waiting: the higher of the two is used), 'lock' */
+function apUse(p){
+  var a=apItem(p);if(!a)return null;
+  var n=apAuto(p,a),o={min:Number(p.min_qty)||0,max:Number(p.max_qty)||0,saf:Number(p.safety_stock)||0},d=n.min-o.min,cost=Number(p.unit_cost)||0,mode='auto';
+  if(apLocked(p))mode='lock';
+  else if(Math.abs(d)>Math.max(3,0.3*Math.max(o.min,n.min))&&Math.abs(d)*cost>=100)mode='review';
+  var fw=S.forecastWeeks||8,rp,up;
+  if(mode==='auto'){rp=n.min;up=n.up;}
+  else{rp=Math.max(Math.ceil(a.rate*a.L+o.saf),o.min);up=Math.ceil(a.rate*(a.L+fw)+o.saf);
+    if(mode==='lock')up=Math.max(up,rp+Math.max(1,Math.ceil(a.rate*fw)));   // your own Min always triggers
+    else{rp=Math.max(rp,n.min);up=Math.max(up,n.up);}}   // waiting for review: the higher of the two, so a part never runs short because nobody looked yet
+  return {mode:mode,a:a,n:n,o:o,rp:rp,up:up,max:mode==='auto'?n.max:mode==='review'?Math.max(o.max,n.max):(o.max||n.max),min:mode==='auto'?n.min:mode==='review'?Math.max(o.min,n.min):o.min,saf:mode==='auto'?n.saf:o.saf,d:d,cash:d*cost};
+}
+function pnMax(p){var u=apUse(p);return u?u.max:(Number(p.max_qty)||0);}
+/* units of a part sitting inside finished stock that is free to sell, no more of any product than it will sell in the window */
+function apBuilt(p){
+  var a=apItem(p);if(!a)return 0;
+  var P=S._ap,now=Date.now(),m=S._apB;if(!m||m.P!==P||m.A!==S.assemblies||m.b!==(S._seriesBump||0)||now-m.at>1500)m=S._apB={P:P,A:S.assemblies,b:S._seriesBump||0,at:now,v:{},fr:{}};
+  if(m.v[p.pn]!==undefined)return m.v[p.pn];
+  var H=a.L+1+(S.forecastWeeks||8),t=0;
+  (P.par[p.pn]||[]).forEach(function(x){
+    var A=x[0],oh=Number(A.total_on_hand)||0;if(oh<=0)return;
+    if(m.fr[A.pn]===undefined)m.fr[A.pn]=Math.max(0,oh-(asmOpenNeed(A.pn)||0));
+    t+=Math.min(m.fr[A.pn],apAsmRate(P,A.pn)*H)*x[1];
+  });
+  return (m.v[p.pn]=Math.floor(t));
+}
+function apStatus(p){
+  var u=apUse(p);if(!u)return null;
+  var pos=stockPosition(p),oo=openOrderedQty(p.pn),cover=pos-oo;
+  if(pos<=u.rp&&_calcSuggestedQtyRaw(p)>0){
+    if(cover<=0&&!oo)return 'Out of Stock';
+    return oo>0?'On Order \u2013 Short':'Order Now';   // there is a PO, but it is too small
+  }
+  if(cover<=u.rp&&oo>0)return 'On Order';
+  if(u.max>0&&(p.total_unpckgd||0)>u.max)return 'Overstock';
+  return pos<=u.rp+2*u.a.rate?'Watch':'OK';
+}
+function apCounts(list){var c={review:0,auto:0,lock:0,none:0};(list||S.parts).forEach(function(p){if(p.discontinued)return;var u=apUse(p);c[u?u.mode:'none']++;});return c;}
+async function apToggle(){
+  var on=!apOn();if(!on&&!confirm('Turn automatic Min / Max off?\n\nThe ERP goes back to the numbers on file, which only change when someone edits them.'))return;
+  if(await apSave(function(c){c.on=on;})){S._ap=null;S.calc=null;S._seriesBump=(S._seriesBump||0)+1;toast('Automatic Min / Max is '+(on?'on':'off'));render();}
+}
+async function apLock(id,on){if(await apSave(function(c){c.lock=c.lock||{};if(on)c.lock[id]=1;else delete c.lock[id];})){toast(on?'Locked: this part keeps its own numbers':'Unlocked: this part follows its sales');render();}}
+async function apWrite(list,label){   // list: [{p, min, max, saf}]
+  if(!list.length||S._apBusy)return 0;
+  S._apBusy=true;render();var done=0,bad=0,prev={at:new Date().toISOString(),what:label,v:{}},i=0;
+  try{
+    list.forEach(function(x){prev.v[x.p.id]=[Number(x.p.min_qty)||0,Number(x.p.max_qty)||0,Number(x.p.safety_stock)||0];});
+    var b=await db.from('settings').upsert({key:'minmax_auto_prev',value:prev},{onConflict:'key'});   // the old numbers first: without them nothing is changed
+    if(b&&b.error)throw new Error('the old numbers could not be saved ('+b.error.message+')');
+    S.settings=Object.assign({},S.settings,{minmax_auto_prev:prev});
+    var work=async function(){while(i<list.length){var x=list[i++],pl={min_qty:x.min,max_qty:x.max,safety_stock:x.saf},r=await db.from('parts').update(Object.assign({updated_at:new Date().toISOString()},pl)).eq('id',x.p.id);
+      if(r&&r.error){bad++;continue;}done++;(function(id,pl){S.parts=S.parts.map(function(q){return q.id===id?Object.assign({},q,pl):q;});})(x.p.id,pl);}};
+    await Promise.all([work(),work(),work(),work(),work(),work()]);
+  }catch(e){toast('Nothing was changed: '+escHtml((e&&e.message)||String(e)),8000);}
+  S._apBusy=false;render();
+  if(done||bad)toast(done+' part'+(done===1?'':'s')+' updated'+(bad?', '+bad+' did not save':'')+'. Undo is on this page.',7000);
+  return done;
+}
+function apTake(ids){return S.parts.filter(function(p){return ids.indexOf(p.id)>=0;}).map(function(p){var u=apUse(p);return u?{p:p,min:u.n.min,max:u.n.max,saf:u.n.saf}:null;}).filter(Boolean);}
+function apApprove(id){apWrite(apTake([id]),'one part');}
+function apApproveAll(){
+  var l=(S._apShown||[]).filter(function(p){var u=apUse(p);return u&&u.mode==='review';});if(!l.length)return;
+  var up=l.filter(function(p){return apUse(p).d>0;}).length;
+  if(confirm('Use the new numbers for '+l.length+' parts?\n\n'+(l.length-up)+' go down, '+up+' go up.\n\nThe old numbers are saved first, so you can undo this.'))apWrite(apTake(l.map(function(p){return p.id;})),l.length+' parts');
+}
+async function apUndo(){
+  var pv=S.settings&&S.settings.minmax_auto_prev;if(typeof pv==='string'){try{pv=JSON.parse(pv);}catch(e){pv=null;}}
+  if(!pv||!pv.v)return;var ids=Object.keys(pv.v);
+  if(!confirm('Put back the old Min, Max and Safety for '+ids.length+' part'+(ids.length===1?'':'s')+'?'))return;
+  apWrite(ids.map(function(id){var p=S.parts.find(function(x){return String(x.id)===id;});return p?{p:p,min:pv.v[id][0],max:pv.v[id][1],saf:pv.v[id][2]}:null;}).filter(Boolean),'undo');
+}
+/* ---- lead times measured from receipts: PO date to the first receipt of each line, one figure per PO ---- */
+async function apLeadLoad(){
+  if(S._apLead||S._apLeadBusy)return;S._apLeadBusy=true;
+  try{
+    var since=new Date(Date.now()-400*86400000).toISOString(),rows=await fetchAll(function(a,b){return db.from('inv_corrections').select('id,created_at,reference_id,adjustment').eq('source','po_receipt').gte('created_at',since).range(a,b);});
+    var ln={},po={},first={},V={};Object.keys(S.poLines||{}).forEach(function(k){(S.poLines[k]||[]).forEach(function(l){ln[String(l.id)]=k;});});(S.purchases||[]).forEach(function(p){po[String(p.id)]=p;});
+    rows.forEach(function(r){if(!(Number(r.adjustment)>0)||!ln[String(r.reference_id)])return;var k=String(r.reference_id),t=Date.parse(r.created_at);if(!first[k]||t<first[k])first[k]=t;});
+    Object.keys(first).forEach(function(k){var P=po[String(ln[k])];if(!P||!P.order_date||!P.vendor)return;var w=(first[k]-Date.parse(String(P.order_date).slice(0,10)+'T12:00:00'))/(7*86400000);if(w<-0.2||w>60||Date.parse(P.order_date)<Date.now()-365*86400000)return;
+      var v=V[P.vendor]=V[P.vendor]||{};(v[P.id]=v[P.id]||[]).push(Math.max(0,w));});
+    S._apLead=Object.keys(V).map(function(v){var a=Object.keys(V[v]).map(function(k){return fcQuantile(V[v][k],0.5);});return {v:v,n:a.length,mid:fcQuantile(a,0.5),p75:fcQuantile(a,0.75),max:Math.max.apply(null,a),sug:a.length>=4?Math.max(1,Math.ceil(fcQuantile(a,0.75)-0.15)):null};}).filter(function(x){return x.n>=3;}).sort(function(a,b){return b.n-a.n;});
+  }catch(e){S._apLead=[];toast('Lead times could not be read: '+escHtml((e&&e.message)||String(e)),7000);}
+  S._apLeadBusy=false;render();
+}
+function apLeadParts(v){return S.parts.filter(function(p){return !p.discontinued&&(p.vendor||'')===v;});}
+async function apLeadUse(v){
+  var x=(S._apLead||[]).find(function(k){return k.v===v;});if(!x||!x.sug||S._apBusy)return;
+  var ps=apLeadParts(v).filter(function(p){return Number(p.lead_time_weeks)!==x.sug;});if(!ps.length){toast('Every part from '+escHtml(v)+' is already at '+x.sug+' weeks');return;}
+  if(!confirm('Set the lead time to '+x.sug+' week'+(x.sug===1?'':'s')+' for '+ps.length+' part'+(ps.length===1?'':'s')+' from '+v+'?\n\nThis replaces any lead time set part by part.'))return;
+  S._apBusy=true;var bad=0;
+  var b=await db.from('settings').upsert({key:'lead_time_prev',value:{at:new Date().toISOString(),vendor:v,v:ps.reduce(function(o,p){o[p.id]=p.lead_time_weeks;return o;},{})}},{onConflict:'key'});
+  if(b&&b.error){S._apBusy=false;toast('Nothing was changed: the old lead times could not be saved',7000);return;}
+  for(var i=0;i<ps.length;i++){var r=await db.from('parts').update({lead_time_weeks:x.sug,updated_at:new Date().toISOString()}).eq('id',ps[i].id);if(r&&r.error)bad++;else(function(id){S.parts=S.parts.map(function(q){return q.id===id?Object.assign({},q,{lead_time_weeks:x.sug}):q;});})(ps[i].id);}
+  S._apBusy=false;toast((ps.length-bad)+' lead times updated'+(bad?', '+bad+' did not save':''),6000);render();
+}
+function apWk(n){return (Math.round(n*10)/10)+' wk';}
+function renderAutoMM(parts){
+  var on=apOn(),P=on?apPlan():null,c=apCounts(parts),v=S.apView||(c.review?'review':'all'),esc=escHtml;
+  var chip=function(k,l,n){return '<button class="filter-chip '+(v===k?'on-teal':'')+'" onclick="S.apView=\''+k+'\';render()">'+l+(n!=null?' <span class="filter-count">'+n+'</span>':'')+'</button>';};
+  var pv=S.settings&&S.settings.minmax_auto_prev;if(typeof pv==='string'){try{pv=JSON.parse(pv);}catch(e){pv=null;}}
+  var bar='<div class="ap-bar"><span class="ap-sw"><b>Auto from sales</b>'+_sw(on,'Automatic Min / Max on or off','apToggle()','Work out Min, Max and Safety from the sales history')+'</span>'
+    +(P?chip('review','Needs review',c.review)+chip('all','All',c.review+c.auto+c.lock)+chip('auto','Following sales',c.auto)+chip('lock','Locked',c.lock)+chip('lead','Vendor lead times'):'')
+    +'<span style="flex:1"></span>'+(P&&pv&&pv.v?'<button class="btn btn-sm" onclick="apUndo()" title="'+esc(new Date(pv.at).toLocaleString())+'">Undo last change</button>':'')
+    +(P&&v==='review'&&c.review?'<button class="btn btn-primary btn-sm" '+(S._apBusy?'disabled':'')+' onclick="apApproveAll()">'+(S._apBusy?'Saving...':'Use new for all '+c.review)+'</button>':'')+'</div>';
+  if(!on)return bar+renderMinMaxTab(parts);
+  if(!P)return bar+'<div class="panel section-empty">Reading two years of sales. The numbers appear here in a few seconds.</div>';
+  if(v==='lead'){
+    if(!S._apLead){setTimeout(apLeadLoad,0);return bar+'<div class="panel section-empty">Reading receipts from the last 12 months...</div>';}
+    return bar+'<p class="ap-note">Measured from the PO date to the first receipt. The suggestion is the time 3 out of 4 POs made it in, so it leaves room for slower ones.</p><div class="tbl-wrap"><table data-tid="aplead" style="font-size:var(--t-md)"><thead class="sticky-header"><tr><th>Vendor</th><th>POs received</th><th>Typical</th><th>3 of 4 arrive in</th><th>Slowest</th><th>Set now</th><th>Suggested</th><th>Action</th></tr></thead><tbody>'
+      +S._apLead.map(function(x){var ps=apLeadParts(x.v),ls=ps.map(function(p){return Number(p.lead_time_weeks)||2;}).sort(function(a,b){return a-b;}),lo=ls[0],hi=ls[ls.length-1],df=x.sug?ps.filter(function(p){return Number(p.lead_time_weeks)!==x.sug;}).length:0;
+        return '<tr><td><b>'+esc(x.v)+'</b><div class="pl-n">'+ps.length+' part'+(ps.length===1?'':'s')+'</div></td><td>'+x.n+'</td><td>'+apWk(x.mid)+'</td><td>'+apWk(x.p75)+'</td><td>'+apWk(x.max)+'</td><td>'+(ps.length?(lo===hi?lo+' wk':lo+' to '+hi+' wk'):'&mdash;')+'</td><td>'+(x.sug?'<b>'+x.sug+' wk</b>':'<span class="t3s">Too few POs</span>')+'</td><td>'+(x.sug&&df?'<button class="btn btn-sm" data-v="'+esc(x.v)+'" onclick="apLeadUse(this.dataset.v)">Use '+x.sug+' for '+df+'</button>':x.sug&&ps.length?'<span class="t3s">Matches</span>':'')+'</td></tr>';}).join('')
+      +'</tbody></table></div>';
+  }
+  var rows=parts.map(function(p){return {p:p,u:apUse(p)};}).filter(function(x){return x.u&&(v==='all'||x.u.mode===v);}),so=(S.filters.planning||{}).sort;
+  if(v==='review'&&(!so||so==='urgency'))rows.sort(function(a,b){return Math.abs(b.u.cash)-Math.abs(a.u.cash);});
+  S._apShown=rows.map(function(x){return x.p;});
+  var tot=rows.reduce(function(t,x){return t+x.u.cash;},0),dn=rows.filter(function(x){return x.u.d<0;}).length,up=rows.filter(function(x){return x.u.d>0;}).length;
+  var chg=function(o,n,lock){return lock?'<b>'+o+'</b>'+(o!==n?'<div class="pl-n">sales say '+n+'</div>':''):o===n?'<b>'+n+'</b>':'<span class="ap-o">'+o+'</span> <span class="ap-ar">&rarr;</span> <b class="'+(n>o?'ap-up':'ap-dn')+'">'+n+'</b>';};
+  var inp=function(p,f){return '<input class="inline-edit" style="width:58px;padding:3px 5px;text-align:center" type="number" min="0" value="'+(p[f]||0)+'" onclick="event.stopPropagation()" onchange="savePlanField(\''+p.id+'\',\''+f+'\',+this.value,\''+esc(String(p.pn).replace(/'/g,"\\'"))+'\').then(render)">';};
+  var none={review:'Nothing is waiting for review.',lock:'No parts are locked.',auto:'No parts here.',all:'No parts match.'}[v];
+  return bar+'<p class="ap-note">'+(v==='review'?rows.length+' big changes: '+dn+' down, '+up+' up. Together they change the reorder points by '+(tot<0?'-':'+')+'$'+Math.abs(Math.round(tot)).toLocaleString()+' at cost. Until you pick, the ERP uses the higher of the two.':v==='lock'?'These parts keep the numbers typed here, whatever sales do.':v==='auto'?'These use the new numbers now. The change was small, or you already approved it.':'Old number on file, then what sales say it should be.')+'</p>'
+    +'<div class="tbl-wrap"><table data-tid="apmm" style="font-size:var(--t-md)"><thead class="sticky-header"><tr><th>Part #</th><th>Description</th><th>Vendor</th><th title="Every sale of the last 26 weeks, through the parts lists, without Black Friday">Uses / wk</th><th>Lead</th><th>Stock</th><th title="Reorder when stock plus on order falls to this">Min</th><th title="Order up to this">Max</th><th title="Already included in Min">Safety</th><th title="Change in Min at cost">Change</th><th>Action</th></tr></thead><tbody>'
+    +(rows.length?rows.map(function(x){
+      var p=x.p,u=x.u,a=u.a,L=u.mode==='lock',bl=apBuilt(p),oo=openOrderedQty(p.pn),tr=a.r26>0?a.r4/a.r26:1,evn=!evTargetsOn()&&a.nb!==null&&a.nb<=a.L+1+(S.forecastWeeks||8)&&a.lift>0;
+      return '<tr class="rowlink" onclick="rowClick(event,function(){lookupGo(\'part\',\''+esc(String(p.pn).replace(/'/g,"\\'"))+'\')})"><td class="pn" style="color:var(--text)">'+dispPn(p)+'</td><td class="ap-ds" title="'+esc(p.description||'')+'">'+esc(p.description||'')+'</td><td class="t3xs">'+esc(p.vendor||'')+'</td>'
+        +'<td><b>'+(a.rate<10?Math.round(a.rate*10)/10:Math.round(a.rate))+'</b>'+(tr>1.25?'<div class="pl-n ap-up">going up</div>':tr<0.75?'<div class="pl-n">slowing down</div>':'')+(a.few?'<div class="pl-n">new, little history</div>':'')+'</td><td>'+apWk(a.L)+'</td>'
+        +'<td><b>'+(p.total_unpckgd||0)+'</b>'+(oo>0?'<div class="pl-n">+'+oo+' on order</div>':'')+(bl>0?'<div class="pl-n">+'+bl+' in built units</div>':'')+'</td>'
+        +'<td>'+(L?inp(p,'min_qty')+(u.o.min!==u.n.min?'<div class="pl-n">sales say '+u.n.min+'</div>':''):chg(u.o.min,u.n.min))+(evn?'<div class="pl-n">Black Friday adds '+a.lift+'</div>':'')+'</td><td>'+(L?inp(p,'max_qty'):chg(u.o.max,u.n.max))+'</td><td>'+(L?inp(p,'safety_stock'):chg(u.o.saf,u.n.saf))+'</td>'
+        +'<td class="'+(u.cash>0?'ap-up':'')+'">'+(Math.round(u.cash)===0?'&mdash;':(u.cash<0?'-':'+')+'$'+Math.abs(Math.round(u.cash)).toLocaleString())+'</td>'
+        +'<td style="white-space:nowrap" onclick="event.stopPropagation()">'+(L?'<button class="btn btn-sm" onclick="apLock(\''+p.id+'\',false)">Unlock</button>':(u.mode==='review'?'<button class="btn btn-teal btn-sm" '+(S._apBusy?'disabled':'')+' onclick="apApprove(\''+p.id+'\')">Use new</button> <button class="btn btn-sm" onclick="apLock(\''+p.id+'\',true)" title="Lock this part to its own numbers">Keep mine</button>':'<span class="t3s">Automatic</span> <button class="btn btn-sm" onclick="apLock(\''+p.id+'\',true)" title="Lock this part to the numbers on file">Lock</button>'))+'</td></tr>';}).join(''):'<tr><td colspan="11" style="padding:34px;text-align:center;color:var(--text3)">'+none+'</td></tr>')
+    +'</tbody></table></div>';
+}
+
 function effectiveWkDemand(p){
+  const _ap=apItem(p);if(_ap)return _ap.rate;   // [v23.269] real use through every parts list, not cut while finished goods are in stock
   const c=S.calc&&S.calc.part&&S.calc.part[p.pn];
   const wk4=(c&&c.wk4)||0;
   const wk12=(c&&c.wk12)||0;
@@ -2114,7 +2331,7 @@ function setupRealtime(){
       rtRender(['assemblies','dashboard','inventory','planning','purchases','packqueue','lookup','cyclecounts','pobuilder','boms','pricelist','production']);
     })
     .on('postgres_changes',{event:'*',schema:'public',table:'dealer_order_requests'},p=>{_rtSeen('dealer_order_requests');try{if(typeof dsLiveChange==='function')dsLiveChange(p);}catch(e){console.warn('[TGK] dealer orders live update failed:',e);}})
-  .on('postgres_changes',{event:'*',schema:'public',table:'settings'},p=>{var r=p.new;if(r&&r.key==='open_work_order')sdRemote('wo',r);else if(r&&r.key==='po_cart')sdRemote('cart',r);if(r&&/^hold_desk_/.test(r.key||'')){S.settings=S.settings||{};S.settings[r.key]=r.value;rtRender(['sales']);}})
+  .on('postgres_changes',{event:'*',schema:'public',table:'settings'},p=>{var r=p.new;if(r&&r.key==='open_work_order')sdRemote('wo',r);else if(r&&r.key==='po_cart')sdRemote('cart',r);if(r&&/^minmax_auto/.test(r.key||'')){S.settings=Object.assign({},S.settings,{[r.key]:r.value});S._ap=null;rtRender(['planning']);}if(r&&/^hold_desk_/.test(r.key||'')){S.settings=S.settings||{};S.settings[r.key]=r.value;rtRender(['sales']);}})
   .on('postgres_changes',{event:'*',schema:'public',table:'sales'},p=>{_rtSeen('sales');
    try{if(typeof dsLiveSale==='function')dsLiveSale(p);}catch(_e){}   // [v23.58] a dealer's open portal learns of the shipment or status change
       if(p.eventType==='INSERT'){
@@ -22059,6 +22276,7 @@ async function _submitPartImpl(eid){
       }
     }
     if(!error&&prev)pushUndo('update','parts',{...prev,...payload},prev,'Edit part: '+dispSku(payload.pn));
+    if(!error&&prev&&apItem(prev)&&!apLocked(prev)&&['min_qty','max_qty','safety_stock'].some(function(k){return payload[k]!==undefined&&(Number(payload[k])||0)!==(Number(prev[k])||0);}))setTimeout(function(){apLock(eid,true);},0);   // [v23.269] a number typed by hand is meant to stay
     // [FIX C] On Hand can be changed directly on this form. Both this and the Edit Assembly form now
     // log an inv_corrections entry and trigger Shopify sync when the direct edit changes stock (below).
     if(!error&&prev&&_ohChanged){
@@ -26079,9 +26297,9 @@ function buildReportRows(id, preset, customFrom, customTo){
 
     case 'inv_overstock':{
       const cols=['Part #','Description','Vendor','On Hand','Max Qty','Excess','Value Excess ($)'];
-      const data=S.parts.filter(p=>!p.discontinued&&p.max_qty>0&&(p.total_unpckgd||0)>p.max_qty).map(p=>{
-        const excess=(p.total_unpckgd||0)-p.max_qty;
-        return{'Part #':p.pn,'Description':p.description||'','Vendor':p.vendor||'','On Hand':p.total_unpckgd||0,'Max Qty':p.max_qty,'Excess':excess,'Value Excess ($)':+(excess*(p.unit_cost||0)).toFixed(2)};
+      const data=S.parts.filter(p=>!p.discontinued&&pnMax(p)>0&&(p.total_unpckgd||0)>pnMax(p)).map(p=>{
+        const excess=(p.total_unpckgd||0)-pnMax(p);
+        return{'Part #':p.pn,'Description':p.description||'','Vendor':p.vendor||'','On Hand':p.total_unpckgd||0,'Max Qty':pnMax(p),'Excess':excess,'Value Excess ($)':+(excess*(p.unit_cost||0)).toFixed(2)};
       }).sort((a,b)=>b['Value Excess ($)']-a['Value Excess ($)']);
       return{cols,data};
     }
@@ -26888,7 +27106,7 @@ function partDossier(pn){
   <div class="kpi-grid kpi-grid-5">
     <div class="kpi ${(p.total_unpckgd||0)<=rp?'kpi-red':'kpi-teal'}"><div class="kpi-label">On Hand</div><div class="kpi-value">${fn(p.total_unpckgd||0)}</div><div class="kpi-sub">Bin: ${p.location||'unassigned'}</div></div>
     <div class="kpi"><div class="kpi-label">Weeks of Stock</div><div class="kpi-value" style="color:${wkColor(w)}">${w!==null?w+'w':'—'}</div><div class="kpi-sub">${avgWk(p).toFixed(1)}/wk · live from sales</div></div>
-    <div class="kpi kpi-orange"><div class="kpi-label">Reorder Pt / Min / Max</div><div class="kpi-value" style="font-size:var(--t-lg)">${rp}<span class="t3s"> / ${p.min_qty||0} / ${p.max_qty||0}</span></div></div>
+    <div class="kpi kpi-orange"><div class="kpi-label">Reorder Pt / Min / Max</div><div class="kpi-value" style="font-size:var(--t-lg)">${(_u=>_u?`${_u.rp}<span class="t3s"> / ${_u.min} / ${_u.max}</span></div><div class="kpi-sub">${_u.mode==='auto'?'Automatic, from sales':_u.mode==='lock'?'Locked by hand':'New numbers wait for review: '+_u.n.min+' / '+_u.n.max}</div>`:`${rp}<span class="t3s"> / ${p.min_qty||0} / ${p.max_qty||0}</span></div>`)(apUse(p))}</div>
     <div class="kpi"><div class="kpi-label">Unit Cost</div><div class="kpi-value" style="font-size:var(--t-xl)">${fc(p.unit_cost||0)}</div><div class="kpi-sub">${freightPerUnit(p.pn)>0?`<b style="color:var(--orange)">${fc(valuationUnitCost(p))} landed</b> (+${fc(freightPerUnit(p.pn))} freight) · `:''}${p.vendor||'no vendor'} · ${ltWeeks(p)}w lead</div></div>
     <div class="kpi kpi-green">${(()=>{const _m=msrpOfPart(p);const _pf=_m.val-valuationUnitCost(p);const _mg=_m.val>0?(_pf/_m.val*100):null;return `<div class="kpi-label">${_m.entered?'MSRP (entered)':'Suggested MSRP'}</div><div class="kpi-value" style="font-size:var(--t-lg)">${fc(_m.val,2)}</div><div class="kpi-sub">${_m.entered?`Profit ${fc(_pf,2)}${_mg!==null?' \u00b7 '+_mg.toFixed(0)+'% margin':''} \u00b7 entered MSRP`:'unit cost \u00d7 1.6 \u2014 60% above cost'}</div>`;})()}</div>
   </div>
@@ -28852,7 +29070,7 @@ function openOrderedQty(pn) {
 // showed as below its reorder point (with a suggested order of 0).
 // stockPosition = on hand - reserved for backorders - promised to open orders + already on order. A part needs reordering when that position is at or
 // below its reorder point AND there is something to order.
-function stockPosition(p){return (p.total_unpckgd||0)-boReserved(p.pn)-(openOrderDemand(p.pn)||0)-(p.build_to_order?0:(openDemandViaBuilds(p.pn)||0))+(openOrderedQty(p.pn)||0);}
+function stockPosition(p){return (p.total_unpckgd||0)-boReserved(p.pn)-(openOrderDemand(p.pn)||0)-(p.build_to_order?0:(openDemandViaBuilds(p.pn)||0))+(openOrderedQty(p.pn)||0)+apBuilt(p);}
 function _partNeedsReorderRaw(p){
  if(!p||p.discontinued)return false;
  if(p.build_to_order)return _calcSuggestedQtyRaw(p)>0;
@@ -29026,6 +29244,7 @@ async function releaseBackorderHold(id){
  return true;
 }
 function calcReorderPoint(p) {
+  {const _u=apUse(p);if(_u)return _u.rp;}   // [v23.269] safety is inside Min, counted once
   if(p&&p.build_to_order)return 0; // build-to-order: ordered only when a finished good needs it, never buffered
   const demand = effectiveWkDemand(p);
   const lt = ltWeeks(p);
@@ -29078,6 +29297,10 @@ function _calcSuggestedQtyRaw(p) {
     const moq=p.moq||0; if(sq>0&&moq>0&&sq<moq)sq=moq;
     return sq;
   }
+  {const _u=apUse(p);
+    if(_u){let q=Math.max(0,_u.up-stockPosition(p));if(q<=0)return 0;
+      const mq=p.moq||0,bk=_getBreaks(p).filter(function(b){return b.qty>0&&b.price>0;}).sort(function(a,b){return a.qty-b.qty;}),em=mq>0?mq:(bk.length?bk[0].qty:0),ml=Number(p.order_multiple)||0;
+      if(em>0&&q<em)q=em;if(ml>0)q=Math.ceil(q/ml)*ml;return Math.ceil(q);}}
   const max = p.max_qty || 0;
   const curr = p.total_unpckgd || 0;
   const reserved = boReserved(p.pn);
@@ -29530,6 +29753,7 @@ function _getPlanningStatusRaw(p) {
     const _oo=openOrderedQty(p.pn);
     return (_pull>0 && (_avail+_oo)<_pull) ? 'Order Now' : 'Build to Order'; // orange only when a finished good it feeds needs building and stock can't cover it
   }
+  {const _s=apStatus(p);if(_s)return _s;}
   const oh=p.total_unpckgd||0;
   const rp=calcReorderPoint(p);
   const sq=_calcSuggestedQtyRaw(p);
@@ -29648,7 +29872,7 @@ function buyView(tab,rows,parts,pStatus,inb){
         v.cell[p.pn]={off:!x.on,
           ck:'<input type="checkbox" class="pl-ck" aria-label="Include '+escHtml(dispPn(p))+'" '+(x.on?'checked':'')+' onclick="event.stopPropagation()" onchange="buyTick('+A(p)+',this.checked)">',
           qty:'<div onclick="event.stopPropagation()" style="cursor:default"><div class="b-q"><button type="button" aria-label="Less" onclick="buyStep('+A(p)+',-1)">&minus;</button><input inputmode="numeric" aria-label="Order quantity" value="'+x.q+'" onfocus="this.select()" onchange="buySet('+A(p)+',this.value)"><button type="button" aria-label="More" onclick="buyStep('+A(p)+',1)">+</button></div>'+(h?'<div class="pl-n" style="font-weight:700">'+h+'</div>':'')+'</div>',
-          st:x.opt?'<span class="pill pill-muted" title="No recent sales. It is only below the minimum you set.">Optional</span><div class="pl-n">'+(p.min_qty>0?'Your minimum is '+p.min_qty:'No recent sales')+'</div>':x.fb?'<span class="pill pill-red">Main vendor out</span><div class="pl-n">using '+escHtml(x.fb.vendor)+'</div>':null,
+          st:x.opt?'<span class="pill pill-muted" title="No use in the last 26 weeks. It is only below the minimum on file.">Optional</span><div class="pl-n">'+(p.min_qty>0?'Your minimum is '+p.min_qty:'No recent sales')+'</div>':x.fb?'<span class="pill pill-red">Main vendor out</span><div class="pl-n">using '+escHtml(x.fb.vendor)+'</div>':null,
           act:x.cost>0?'<b>'+buyMoney(x.total)+'</b><div class="pl-n">'+fc(x.cost)+' each</div>':'<b style="color:var(--red)">No price</b><div class="pl-n">Add one first</div>'};
       });
     });
@@ -29760,7 +29984,7 @@ function renderPlanning() {
   });
 
   const needsReorder=allTracked.filter(p=>({'Out of Stock':1,'Order Now':1,'On Order – Short':1})[pStatus(p)]);
-  const overstock=allTracked.filter(p=>p.max_qty>0&&(p.total_unpckgd||0)>p.max_qty);
+  const overstock=allTracked.filter(p=>pnMax(p)>0&&(p.total_unpckgd||0)>pnMax(p));
 
   // Status colour carries meaning at a glance. Applied to the chip so the icon (which paints
   // with currentColor) and the label always agree, and skipped on the active chip so the
@@ -29849,7 +30073,7 @@ function renderPlanning() {
       <span style="flex:1"></span>${_sortSel()}${purchPlanningBits()}
     </div>
   </div>`:''}
-  ${S.planTab==='minmax'?renderMinMaxTab(parts):S.planTab==='builder'?renderPOBuilderTab():S.planTab==='dev'?renderDevPartsTab(devOnlyParts):S.planTab==='roi'?renderROITab():S.planTab==='events'?renderHolidayPlanner():`
+  ${S.planTab==='minmax'?renderAutoMM(parts):S.planTab==='builder'?renderPOBuilderTab():S.planTab==='dev'?renderDevPartsTab(devOnlyParts):S.planTab==='roi'?renderROITab():S.planTab==='events'?renderHolidayPlanner():`
   <div class="tbl-wrap">
   <table data-tid="planning" style="font-size:var(--t-md)"><thead class="sticky-header"><tr>
     <th style="cursor:pointer;padding:6px 8px" onclick="(()=>{const d=(S.filters.planning||{}).sort==='pn'&&(S.filters.planning||{}).dir==='asc'?'desc':'asc';setFilter('planning','sort','pn');setFilter('planning','dir',d)})()">Part # ${sortField==='pn'?(sortDir==='asc'?'↑':'↓'):''}</th>
@@ -29894,7 +30118,7 @@ function renderPlanning() {
     const effectiveStock=effectiveOh+onOrder;
     const wkd=effectiveWkDemand(p); // weighted/trending-aware demand rate
     const wk4d=avgWk4(p);
-    const rawWk12=(S.calc&&S.calc.part&&S.calc.part[p.pn]&&S.calc.part[p.pn].wk12)||0; // raw 12wk baseline for trend
+    const _api=apItem(p),rawWk12=_api?_api.r12:((S.calc&&S.calc.part&&S.calc.part[p.pn]&&S.calc.part[p.pn].wk12)||0); // raw 12wk baseline for trend
     const wksStock=wkd>0?(displayOh/wkd).toFixed(1):null;
 
     let trend='',trendColor='var(--text3)',trendTitle='';
@@ -29912,10 +30136,10 @@ function renderPlanning() {
     const demSrcIcon=hasLive?'<span title="'+demSrcTitle+'" style="font-size:var(--t-xs);color:var(--teal);margin-left:2px"><span class="ic ic-chart"></span></span>':'<span title="'+demSrcTitle+'" style="font-size:var(--t-xs);color:var(--text3);margin-left:2px"><span class="ic ic-clipboard"></span></span>';
     const bomBadge=inBOM?'<span title="BOM demand included" style="font-size:8px;color:var(--purple);background:rgba(124,58,237,.12);border-radius:var(--r-sm);padding:0 3px;margin-left:2px">BOM</span>':'';
 
-    const barMax=p.max_qty>0?p.max_qty:Math.max(rp*2,effectiveOh,1);
+    const _mx=pnMax(p),barMax=_mx>0?_mx:Math.max(rp*2,effectiveOh,1);
     const barPct=Math.min(100,Math.round((effectiveOh/barMax)*100));
-    const barColor=effectiveOh<=0?'var(--red)':effectiveOh<=rp?'var(--orange)':p.max_qty>0&&oh>p.max_qty?'var(--yellow)':'var(--teal)';
-    const ohColor=effectiveOh<=rp&&onOrder===0?'var(--red)':effectiveOh<=rp?'var(--orange)':oh>=(p.max_qty||999999)?'var(--yellow)':'var(--text)';
+    const barColor=effectiveOh<=0?'var(--red)':effectiveOh<=rp?'var(--orange)':_mx>0&&oh>_mx?'var(--yellow)':'var(--teal)';
+    const ohColor=effectiveOh<=rp&&onOrder===0?'var(--red)':effectiveOh<=rp?'var(--orange)':oh>=(_mx||999999)?'var(--yellow)':'var(--text)';
 
     const pbHint=nextBreakHint(p,orderQty);
     const tierOpp=(orderQty>0)?advTierOpp(p,orderQty):null;
@@ -29963,7 +30187,7 @@ function renderPlanning() {
         ${demSrcIcon}${bomBadge}
       </td>
       <td style="font-weight:700;font-size:var(--t-md);font-family:var(--mono);vertical-align:middle" title="Weeks of stock at current demand rate${wksNeg?' — IN DEFICIT: reserved backorders exceed on-hand stock':''}"><span style="color:${wksColor};background:${wksBg};padding:${wksPad};border-radius:${wksRadius};display:inline-block">${wksStock!==null?wksStock+'w':'—'}</span></td>
-      <td style="vertical-align:middle;padding:6px 8px" title="Reorder point: ${rp} · Need: ${S.forecastWeeks||8}w + ${ltWeeks(p)}w lead = ${(S.forecastWeeks||8)+ltWeeks(p)}w coverage · MOQ: ${effectiveMOQ>0?(effectiveMOQ+(moq>0?' (explicit)':' (Tier 1 break)')):'none'} · On order: ${onOrder} · Max (order-up-to, info only): ${p.max_qty>0?p.max_qty:'none'}">
+      <td style="vertical-align:middle;padding:6px 8px" title="Reorder point: ${rp} · Need: ${S.forecastWeeks||8}w + ${ltWeeks(p)}w lead = ${(S.forecastWeeks||8)+ltWeeks(p)}w coverage · MOQ: ${effectiveMOQ>0?(effectiveMOQ+(moq>0?' (explicit)':' (Tier 1 break)')):'none'} · On order: ${onOrder} · Max: ${pnMax(p)>0?pnMax(p):'none'}">
         ${_bc.qty?_bc.qty:alreadyCovered
           ? '<span style="color:var(--teal);font-size:var(--t-sm);font-weight:700">&#10003; Covered</span><div style="font-size:var(--t-xs);color:var(--text3);margin-top:1px">'+onOrder+' inbound'+draftNote(p.pn)+'</div>'
           : sq===0
@@ -45634,7 +45858,7 @@ function printPriceList(){
         try{startAutoRefresh();}catch(e){console.error('startAutoRefresh:',e);}
         try{setTimeout(salesTopUp,2500);}catch(e){}   // [v23.171] the rest of the 12 months, in the background
         try{maybeDailyStockCheck();}catch(e){console.warn('stock check:',e);}
-        try{setTimeout(function(){buildForecasts();},9000);}catch(e){}
+        try{setTimeout(function(){buildForecasts();},9000);setInterval(function(){buildForecasts();},3600000);}catch(e){}
         try{setTimeout(function(){if(evTargetsOn()&&typeof hpLoadHistory==='function'&&!S._hpHist)hpLoadHistory(false);},12000);}catch(e){}
         try{
   const _rh=(window.location.hash||'').replace(/^#/,'').split('?')[0].toLowerCase();
@@ -51831,6 +52055,7 @@ html body .sales-count:not(.so-cnt-dup)~.so-sync{margin-left:0}
 </style>
 <script>document.addEventListener('click',function(e){document.querySelectorAll('details.so-dd[open]').forEach(function(d){if(!d.contains(e.target)||e.target.closest('.so-ddp button'))d.open=false;});});</script>
 <style id="v267-buy">
+.ap-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:12px 0 10px}.ap-sw{display:flex;align-items:center;gap:8px;font-size:var(--t-sm);margin-right:8px}.ap-note{font-size:var(--t-sm);color:var(--text2);margin:0 0 10px}.ap-o{color:var(--text3)}.ap-ar{color:var(--text3)}.ap-up{color:var(--orange)}.ap-dn{color:var(--teal)}.ap-ds{max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--t-sm)}
 .b-note{font-size:13px;color:var(--text3);margin:8px 2px 14px}.pl-n a{text-decoration:none!important}.pl-n{font-size:var(--t-xs);color:var(--text3);margin-top:2px}
 html body table[data-tid="planning"] tr.pl-grp td{padding:7px 14px!important;background:rgba(13,148,136,.1)!important;border-top:2px solid rgba(13,148,136,.3);border-bottom:1px solid rgba(13,148,136,.2);cursor:default}.pl-grp div{display:flex;align-items:center;gap:12px}.pl-grp b{font-size:var(--t-md);color:var(--text)}.pl-grp span{flex:1;font-size:var(--t-sm);color:var(--text3)}.pl-grp strong{font-size:var(--t-md);color:var(--text)}
 .pl-ck{width:16px;height:16px;margin-right:9px;vertical-align:-3px;accent-color:#0d9488;cursor:pointer}tr.pl-off td{opacity:.5}tr.pl-off td:first-child{opacity:1}
@@ -52064,7 +52289,7 @@ html body table[data-tid="planning"] tr.pl-grp td{padding:7px 14px!important;bac
  html body .topbar #cart-badge{position:absolute;top:-5px;right:-5px}
 }
 </style>
-<script src="vendor-status.js?v=23.268" defer></script>
+<script src="vendor-status.js?v=23.269" defer></script>
 <style>
 /* [v23.249] tighter phone cards */
 @media(max-width:768px){
