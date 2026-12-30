@@ -724,7 +724,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.277';
+const TGK_ERP_VERSION = 'v23.278';
 const TGK_ERP_BUILD_DATE = '2026-12-28';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -4208,6 +4208,7 @@ function d2OpenPOs(c){
 function dashChecks(c){
   var rows=dashNeedsRows(c,{skipOrders:true}).filter(function(r){return !/^(parts to reorder|overdue po|assembly stock alerts|finished goods to build)/i.test(String(r.title));});
   if(c.boxLog>0)rows.unshift({level:'orange',cnt:String(c.boxLog),title:'Shipped orders missing a shipping box',sub:'the outer box was not taken off stock',nav:'openPendingBoxModal()',lbl:'View'});
+  if(wkDue())rows.push({level:'yellow',cnt:'',title:'Weekly count is due',sub:'about 20 items, picked for you',nav:"S._wkShow=true;S.countMode='home';S.activeCount=null;nav('cyclecounts')",lbl:'Start'});
   if(c.openCounts>0)rows.push({level:'yellow',cnt:String(c.openCounts),title:'Cycle counts in progress',sub:'',nav:"nav('cyclecounts')",lbl:'Open'});
   return rows;
 }
@@ -24167,6 +24168,7 @@ async function doLogin(){
   if(btn){btn.disabled=true;btn.textContent='Signing in\u2026';}
   const{data,error}=await db.auth.signInWithPassword({email,password});
   if(error){if(err)err.textContent=error.message;if(btn){btn.disabled=false;btn.textContent='Sign In';}return;}
+  outWatch();
   await loadUserProfile(data.user);
   if(window._tgkAppBlocked)return;
   hideAuthGate();
@@ -24179,6 +24181,24 @@ async function doLogin(){
 // from the Command Center means the person already confirmed intent there - popping a SECOND
 // "Sign out?" dialog inside this iframe for something they didn't directly click would be
 // confusing, not careful.
+// [v23.278] A sign-in can end while the ERP is open. It used to keep running signed out, with nothing on screen.
+async function outCheck(){
+  if(!db||!db.auth||!S.currentUserId)return outBar(false);
+  var ss=null;try{var r=await db.auth.getSession();if(r&&r.error)return;ss=r&&r.data&&r.data.session;}catch(e){return;}
+  outBar(!ss&&!!S.currentUserId);
+}
+function outBar(on){
+  var b=document.getElementById('out-bar'),g=document.getElementById('auth-gate');
+  if(!on||(g&&g.style.display==='flex')){if(b)b.remove();return;}
+  if(b)return;b=document.createElement('div');b.id='out-bar';b.setAttribute('role','alert');
+  b.innerHTML='<span><b>You are signed out.</b> Changes will not save until you sign in again.</span><button class="btn btn-primary" onclick="outBar(false);showAuthGate()">Sign in</button>';
+  document.body.appendChild(b);
+}
+function outWatch(){
+  if(window._outOn)return;window._outOn=true;
+  try{db.auth.onAuthStateChange(function(ev){if(ev==='SIGNED_OUT'||ev==='SIGNED_IN'||ev==='TOKEN_REFRESHED')setTimeout(outCheck,1500);});}catch(e){}
+  setInterval(outCheck,60000);document.addEventListener('visibilitychange',function(){if(!document.hidden)setTimeout(outCheck,1500);});
+}
 async function _doSignOutNow(){
   await db.auth.signOut();
   S.currentUserId=null;S.currentUser=null;S.currentRole=null;S.currentFullName=null;
@@ -35704,7 +35724,55 @@ function _expandFgBomTree(bomPn){
   return items.filter(function(i){if(seen.has(i.pn))return false;seen.add(i.pn);return true;});
 }
 
-async function createCycleCount(cat,pnList) {
+/* ===== [v23.278] SHORT COUNTS: the ERP picks what is worth counting =====
+   Weekly: parts holding up orders, items that were off last time, stock below zero, then the most valuable items nobody has counted in 90 days. Most valuable: the biggest dollars on the shelf (year end). */
+async function wkLoad(){
+  var w=S._wk||(S._wk={});if(w.busy||w.ok||w.err)return;w.busy=true;
+  try{var from=new Date(Date.now()-400*864e5).toISOString();
+    var L=await fetchAll(function(f,t){return db.from('cycle_count_lines').select('pn,expected_qty,actual_qty,counted_at').not('actual_qty','is',null).gte('counted_at',from).order('id').range(f,t);});
+    var C=await fetchAll(function(f,t){return db.from('inv_corrections').select('pn,previous_qty,new_qty,created_at').in('source',['spot_count','walk_count']).gte('created_at',from).order('id').range(f,t);});
+    var m={},put=function(pn,at,exp,act){if(!at)return;var x=m[pn];if(!x||at>x.at)m[pn]={at:at,exp:Number(exp)||0,act:Number(act)||0};};
+    L.forEach(function(l){put(l.pn,l.counted_at,l.expected_qty,l.actual_qty);});C.forEach(function(c){put(c.pn,c.created_at,c.previous_qty,c.new_qty);});
+    w.last=m;w.ok=true;
+  }catch(e){w.err=(e&&e.message)||'no connection';}
+  w.busy=false;if(S.view==='cyclecounts'||S.view==='dashboard')scheduleRender();
+}
+function wkDays(at){return Math.floor((Date.now()-new Date(at).getTime())/864e5);}
+function wkPick(mode,n){
+  var last=(S._wk||{}).last||{},out=[],seen={},U=function(x,t){return t==='part'?valuationUnitCost(x):(bomCostOf(x.pn,0)||0);};
+  var all=S.parts.filter(function(p){return !p.discontinued&&p.stage!=='dev'&&!isPackagingOrSupplyPart(p.pn,'part')&&(Number(p.total_unpckgd)||0)<900000;}).map(function(p){return {x:p,t:'part',q:Number(p.total_unpckgd)||0};})
+    .concat(S.assemblies.filter(function(a){return !a.discontinued&&!isDev(a);}).map(function(a){return {x:a,t:'assembly',q:Number(a.total_on_hand)||0};}));
+  var by={};all.forEach(function(i){i.v=Math.max(0,i.q)*U(i.x,i.t);i.l=last[i.x.pn];i.d=i.l?wkDays(i.l.at):null;by[i.x.pn]=i;});
+  var add=function(i,why){if(!i||seen[i.x.pn]||out.length>=n)return false;seen[i.x.pn]=1;out.push({pn:i.x.pn,sku:dispPn(i.x),desc:i.x.description||'',loc:i.x.location||'',q:i.q,v:i.v,why:why,d:i.d});return true;};
+  if(mode==='value'){all.slice().sort(function(a,b){return b.v-a.v;}).slice(0,n).forEach(function(i){add(i,buyMoney(i.v)+' on the shelf');});return out;}
+  var third=Math.max(2,Math.round(n*.3)),c=0;
+  try{dashWaiting().rows.forEach(function(g){g.parts.slice(0,1).forEach(function(m){var i=by[(partByPn(m.pn)||{}).pn];if(c<third&&i&&!(i.d!==null&&i.d<14)&&add(i,g.n+' order'+(g.n===1?'':'s')+' waiting on it'))c++;});});}catch(e){console.warn('[weekly count]',e);}
+  all.filter(function(i){return i.q<0;}).slice(0,3).forEach(function(i){add(i,'Shows '+i.q+' in stock');});
+  c=0;all.filter(function(i){return i.l&&i.d>=14&&Math.abs(i.l.act-i.l.exp)>Math.max(1,Math.abs(i.l.exp)*.05);}).sort(function(a,b){return Math.abs(b.l.act-b.l.exp)*U(b.x,b.t)-Math.abs(a.l.act-a.l.exp)*U(a.x,a.t);}).forEach(function(i){var k=i.l.act-i.l.exp;if(c<third&&add(i,'Off by '+(k>0?'+':'')+(Math.round(k*100)/100)+' last time'))c++;});
+  all.filter(function(i){return i.q>0&&(i.d===null||i.d>90);}).sort(function(a,b){return b.v-a.v;}).forEach(function(i){add(i,i.d===null?'No count in over a year':'Last counted '+i.d+' days ago');});
+  return out;
+}
+function wkMode(m){S._wkMode=m;S._wkOff={};if(m==='value'&&!S._wkNset)S._wkN=25;else if(!S._wkNset)S._wkN=20;render();}
+function wkSize(n){S._wkN=Number(n);S._wkNset=true;render();}
+function wkTick(pn,on){(S._wkOff=S._wkOff||{})[pn]=!on;render();}
+function wkOpen(){S._wkShow=!S._wkShow;render();}
+async function wkStart(){
+  var mode=S._wkMode||'week',L=wkPick(mode,S._wkN||20).filter(function(i){return !(S._wkOff||{})[i.pn];});if(!L.length){toast('Nothing ticked');return;}
+  if(S._wkBusy)return;S._wkBusy=true;try{await createCycleCount('list',L.map(function(i){return i.pn;}),mode==='value'?'Most valuable':'Weekly count');S._wkOff={};S._wkShow=false;}finally{S._wkBusy=false;}
+}
+function wkDue(){var c=(S.cycleCounts||[]).filter(function(x){return x.category_filter==='Weekly count';})[0];return !c?true:c.status==='Open'?false:wkDays(c.completed_at||c.created_at)>=7;}
+function wkPanelHtml(){
+  wkLoad();var w=S._wk||{},mode=S._wkMode||'week',n=S._wkN||20,off=S._wkOff||{},open=!!S._wkShow;
+  var lastW=(S.cycleCounts||[]).filter(function(x){return x.category_filter==='Weekly count'&&x.status==='Complete';})[0];
+  var head='<div class="panel wk"><div class="wk-h"><div><b>Short count</b><small>'+(lastW?'Last weekly count '+new Date(lastW.completed_at||lastW.created_at).toLocaleDateString('en-US',{month:'short',day:'numeric'}):'The ERP picks what is worth counting')+'</small></div><button class="btn '+(open?'':'btn-primary')+'" onclick="wkOpen()">'+(open?'Close':'See the list')+'</button></div>';
+  if(!open)return head+'</div>';
+  if(w.err)return head+'<p class="wk-n">Could not load past counts: '+escHtml(w.err)+' <a onclick="S._wk=null;render()">Try again</a></p></div>';
+  if(!w.ok)return head+'<p class="wk-n">Loading past counts...</p></div>';
+  var L=wkPick(mode,n),on=L.filter(function(i){return !off[i.pn];});
+  return head+'<div class="wk-c">'+[['week','Weekly count'],['value','Most valuable']].map(function(m){return '<span class="d2-fc'+(mode===m[0]?' on':'')+'" role="button" tabindex="0" onclick="wkMode(\''+m[0]+'\')">'+m[1]+'</span>';}).join('')+'<select class="form-input" aria-label="How many items" onchange="wkSize(this.value)">'+[10,20,25,30,50].map(function(k){return '<option'+(k===n?' selected':'')+' value="'+k+'">'+k+' items</option>';}).join('')+'</select><button class="btn btn-primary" onclick="wkStart()">Start count ('+on.length+')</button></div>'
+    +(L.length?'<div class="wk-l">'+L.map(function(i){return '<label class="wk-r"><input type="checkbox" '+(off[i.pn]?'':'checked ')+'onchange="wkTick(\''+escHtml(i.pn).replace(/'/g,"\\'")+'\',this.checked)"><span class="wk-p"><b>'+escHtml(i.sku)+'</b><small>'+escHtml(i.desc)+'</small></span><span class="wk-b">'+(i.loc?'Bin '+escHtml(i.loc):'No bin')+'</span><span class="wk-q">'+i.q.toLocaleString()+' in ERP</span><span class="wk-w">'+escHtml(i.why)+'</span></label>';}).join('')+'</div>':'<p class="wk-n">Nothing needs counting.</p>')+'</div>';
+}
+async function createCycleCount(cat,pnList,label) {
   let items=[];
   const liveParts=S.parts.filter(p=>!p.discontinued);
   const liveAsm=S.assemblies.filter(a=>!a.discontinued&&!isDev(a));
@@ -35730,7 +35798,7 @@ async function createCycleCount(cat,pnList) {
 
   if(!items.length){toast('Nothing in that selection');return;}
 
-  const {data,error}=await db.from('cycle_counts').insert({status:'Open',notes:'',category_filter:(cat==='list'?'Selected items':cat)}).select().single();
+  const {data,error}=await db.from('cycle_counts').insert({status:'Open',notes:'',category_filter:(cat==='list'?(label||'Selected items'):cat)}).select().single();
   if(error){toast('Error creating count: '+error.message);return;}
 
   const makeLines=(withType)=>items.map(i=>{
@@ -35796,6 +35864,7 @@ function renderCycleCounts() {
 
   return `
 
+  ${wkPanelHtml()}
   <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:14px;margin-bottom:20px">
     <div class="panel" style="padding:20px;cursor:pointer;border:2px solid var(--border);transition:border-color .15s;text-align:center" onclick="S.countMode='spot';render()" onmouseover="this.style.borderColor='var(--teal)'" onmouseout="this.style.borderColor='var(--border)'">
       <div style="font-size:28px;margin-bottom:8px"><span class="ic ic-flame"></span></div>
@@ -36450,7 +36519,8 @@ async function applyCountCorrections(countId,opts) {
     // fresh from the database, not the possibly stale screen copy
     const _fresh=await db.from(it.isAsm?'assemblies':'parts').select(it.isAsm?'total_on_hand':'total_unpckgd').eq('id',it.rec.id).maybeSingle();
     const cur=(!_fresh.error&&_fresh.data)?Number(it.isAsm?_fresh.data.total_on_hand:_fresh.data.total_unpckgd)||0:(Number(it.isAsm?it.rec.total_on_hand:it.rec.total_unpckgd)||0);
-    const sysAtCount=Math.max(0,_histOk?(cur-(_moved.get(it)||0)):cur); // on-hand is never below 0 physically
+    const _at=_histOk?(cur-(_moved.get(it)||0)):cur,sysAtCount=cur<0?_at:Math.max(0,_at);   // [v23.278] an item stored below 0 now ends at the counted number (-1 counted as 3 used to give 2)
+    // on-hand is never below 0 physically
     const _d=Number(line.actual_qty)-sysAtCount;
     if(!_d)continue;
     const _why=it.isAsm?('Cycle Count (finished/sub \u2014 components untouched)'+(line.notes?' \u2014 '+line.notes:'')):('Cycle Count '+(line.notes?'\u2014 '+line.notes:''));
@@ -46153,6 +46223,7 @@ try{history.replaceState(snapState(),'','#'+S.view);}catch(e){}
         });
         return;
       }
+      outWatch();
       try{await loadUserProfile(session.user);}catch(pe){console.warn('Profile load:',pe);}
       if(window._tgkAppBlocked)return; // ERP switched off for this person - stay on the blocked screen
       tryConnect(1);
@@ -52551,5 +52622,8 @@ html body #content table.m-cards.rescols[data-tid="sales"] tbody tr td:nth-child
 <style>html body table[data-pq] tr.pl-grp td{padding:7px 14px!important;background:rgba(13,148,136,.1)!important;border-top:2px solid rgba(13,148,136,.3);border-bottom:1px solid rgba(13,148,136,.2);cursor:default}.pl-grp div,.pq-grp div{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}.pq-grp{padding:14px 2px 6px}.pq-grp b,table[data-pq] .pl-grp b{font-size:14px}.pq-grp span,table[data-pq] .pl-grp span{font-size:12px;color:var(--text3)}.pq-s{display:block;font-size:11px;line-height:1.35;color:var(--text3);margin-top:3px;font-weight:500;white-space:normal}.pq-s.bad{color:var(--red)}.kpi.pq-on{box-shadow:inset 0 -4px 0 var(--teal)}</style>
 <style>.iv{margin:0 0 12px;padding:14px 16px;background:var(--bg1);border:1px solid var(--border);border-radius:var(--r-md)}.iv-h{display:flex;align-items:flex-end;gap:18px;flex-wrap:wrap;padding-bottom:12px}.iv-h small{display:block;font-size:var(--t-sm);color:var(--text3)}.iv-h b{font-size:26px;line-height:1.1}.iv-h label{display:flex;flex-direction:column;gap:3px;font-size:var(--t-sm);color:var(--text3);margin-left:auto}.iv-h>.btn,.iv-h>.t3s{margin-bottom:4px}.iv-r{display:flex;align-items:center;gap:12px;padding:8px 2px;border-top:1px solid var(--border);cursor:pointer;font-size:var(--t-md)}.iv-r span{flex:1;min-width:0}.iv-r small{color:var(--text3);font-size:var(--t-sm);margin-left:8px}.iv-r i{font-style:normal;color:var(--text3);font-size:var(--t-sm);width:80px;text-align:right}.iv-r u{text-decoration:none;font-weight:700;width:110px;text-align:right}.iv-r.off b,.iv-r.off u{color:var(--text3);font-weight:500}.iv-w{margin:10px 0 0;font-size:var(--t-sm);color:var(--orange)}
 @media(max-width:768px){.iv-h label{margin-left:0;width:100%}.iv-r small{display:block;margin:1px 0 0}.iv-r i{display:none}.iv-r u{width:auto}}</style>
+<style>.wk{padding:14px 18px!important;margin-bottom:14px}.wk-h{display:flex;align-items:center;justify-content:space-between;gap:12px}.wk-h b{font-size:var(--t-lg)}.wk-h small{display:block;color:var(--text3);font-size:var(--t-sm);margin-top:2px}.wk-c{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:14px 0 6px}.wk-c select{width:auto}.wk-c .btn{margin-left:auto}.wk-n{margin:12px 0 0;color:var(--text2);font-size:var(--t-md)}.wk-n a{color:var(--teal);cursor:pointer}.wk-r{display:flex;align-items:center;gap:14px;padding:8px 0;border-top:1px solid var(--border);cursor:pointer;font-size:var(--t-md)}.wk-r input{flex:none}.wk-p{flex:1;min-width:0}.wk-p b{font-family:var(--mono);font-size:var(--t-md)}.wk-p small{color:var(--text3);font-size:var(--t-sm);margin-left:10px}.wk-p{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.wk-b{flex:none;width:86px;color:var(--text2)}.wk-q{flex:none;width:110px;text-align:right;color:var(--text2)}.wk-w{flex:none;width:210px;color:var(--text)}
+@media(max-width:768px){.wk-r{flex-wrap:wrap;gap:2px 12px}.wk-p{flex:1 1 70%}.wk-p small{display:block;margin:0;overflow:hidden;text-overflow:ellipsis}.wk-b{width:auto;margin-left:34px}.wk-q{width:auto}.wk-w{width:100%;padding-left:34px;color:var(--text3);font-size:var(--t-sm)}.wk-c .btn{margin-left:0;width:100%;justify-content:center;text-align:center}}</style>
+<style>#out-bar{position:fixed;z-index:99990;left:50%;bottom:22px;transform:translateX(-50%);width:max-content;max-width:calc(100vw - 24px);display:flex;align-items:center;gap:14px;padding:12px 14px 12px 18px;background:#fff;color:#1b2430;border:1px solid var(--red);border-left-width:5px;border-radius:8px;box-shadow:0 8px 30px rgba(0,0,0,.22);font-size:var(--t-md)}#out-bar .btn{flex:none}</style>
 </body>
 </html>
