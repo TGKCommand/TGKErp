@@ -1205,6 +1205,13 @@ async function voidSweep(): Promise<any> {
 // so you can see which tool still needs updating), 'enforce' (refuse them), 'off'.
 const EDGE_BUILD = 'v23.260'
 const _gateLogged: Record<string, number> = {}
+function isShipStationUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw)
+    return u.protocol === 'https:' && /^ssapi\d*\.shipstation\.com$/.test(u.hostname) && !u.port && !u.username && !u.password
+  } catch (_) { return false }
+}
+
 async function authGate(req: Request, fn: string, action: string): Promise<Response | null> {
   const mode = (Deno.env.get('EDGE_AUTH_MODE') || 'log').toLowerCase()
   if (mode === 'off') return null
@@ -2411,7 +2418,9 @@ async function handleRequest(req: Request): Promise<Response> {
   const fetchUrl = /includeShipmentItems=/i.test(resource_url)
     ? resource_url.replace(/includeShipmentItems=\w+/i, 'includeShipmentItems=true')
     : resource_url + (resource_url.includes('?') ? '&' : '?') + 'includeShipmentItems=true'
-  const ssRes = await fetch(fetchUrl, { headers: { Authorization: 'Basic ' + auth } })
+  // [security] The ShipStation key is only ever sent to ShipStation. Redirects are refused.
+  if (!isShipStationUrl(fetchUrl)) return new Response('resource_url not allowed', { status: 400, headers: CORS })
+  const ssRes = await fetch(fetchUrl, { headers: { Authorization: 'Basic ' + auth }, redirect: 'error' })
   if (!ssRes.ok) return new Response('SS fetch failed: ' + ssRes.status, { status: 502, headers: CORS })
   const data = await ssRes.json()
   // [AUDIT] Every ShipStation delivery first finishes any deduction an earlier delivery left pending.
