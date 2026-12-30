@@ -190,6 +190,24 @@ async function openDemandFor(canonPn: string, newSku?: string | null): Promise<n
 }
 // [v23.120] WHAT OPEN ORDERS HAVE CLAIMED, DOWN THE WHOLE BILL OF MATERIALS (the ERP's boNeed). An open order for a finished good spoils its parts too: the units it still needs beyond what is built use up its
 // sub-assemblies and raw parts, and so on down. need(pn) = the open orders on the item itself plus what building every assembly that uses it will take. Read once and kept for a few seconds.
+// [v23.279] Who uses what (the bill of materials) hardly ever changes, so it is kept for a minute. What open orders have claimed and what is on the shelf are still read fresh, exactly as before.
+let _parentsCache: { t: number, map: Record<string, { parent: string, qty: number }[]> } | null = null
+async function bomParents(allAsm: string[]): Promise<Record<string, { parent: string, qty: number }[]>> {
+  if (_parentsCache && Date.now() - _parentsCache.t < 60000) return _parentsCache.map
+  const parentsOf: Record<string, { parent: string, qty: number }[]> = {}
+  let whole = allAsm.length > 0
+  for (let i = 0; i < allAsm.length; i += 150) {
+    const read = await readBomRows(allAsm.slice(i, i + 150))
+    let rows: any[] = read.rows || []
+    if (!rows.length) whole = false   // an empty batch may be a failed read: use it now, do not keep it
+    const kid = await aliasToCanonical(rows.map((r: any) => r.child_pn))
+    rows.forEach((r: any) => { if (kid[r.child_pn]) r.child_pn = kid[r.child_pn] })
+    if (!read.exploded) rows = expandKitRows(rows, await loadKitMap())
+    for (const r of rows) (parentsOf[r.child_pn] = parentsOf[r.child_pn] || []).push({ parent: r.parent_pn, qty: Number(r.qty) || 1 })
+  }
+  if (whole) _parentsCache = { t: Date.now(), map: parentsOf }
+  return parentsOf
+}
 let _needCache: { t: number, need: (pn: string) => number } | null = null
 async function reservedNeeds(): Promise<(pn: string) => number> {
   if (_needCache && Date.now() - _needCache.t < 5000) return _needCache.need   // short on purpose: an order or a shipment a moment ago must be seen (it is also cleared on every order event and deduction)
@@ -210,16 +228,7 @@ async function reservedNeeds(): Promise<(pn: string) => number> {
   const { data: asms } = await db.from('assemblies').select('pn,total_on_hand,discontinued,stage').limit(10000)
   const asmMap: Record<string, { oh: number, live: boolean }> = {}
   for (const a of (asms || []) as any[]) asmMap[a.pn] = { oh: Number(a.total_on_hand) || 0, live: !a.discontinued && a.stage !== 'dev' }
-  const parentsOf: Record<string, { parent: string, qty: number }[]> = {}
-  const allAsm = Object.keys(asmMap)
-  for (let i = 0; i < allAsm.length; i += 150) {
-    const read = await readBomRows(allAsm.slice(i, i + 150))
-    let rows: any[] = read.rows || []
-    const kid = await aliasToCanonical(rows.map((r: any) => r.child_pn))
-    rows.forEach((r: any) => { if (kid[r.child_pn]) r.child_pn = kid[r.child_pn] })
-    if (!read.exploded) rows = expandKitRows(rows, await loadKitMap())
-    for (const r of rows) (parentsOf[r.child_pn] = parentsOf[r.child_pn] || []).push({ parent: r.parent_pn, qty: Number(r.qty) || 1 })
-  }
+  const parentsOf = await bomParents(Object.keys(asmMap))
   const memo: Record<string, number> = {}
   const need = (pn: string, d = 0): number => {
     if (d > 6) return 0
@@ -655,6 +664,40 @@ async function readBomRows(parents: string[]): Promise<{ rows: any[], exploded: 
   const { data } = await db.from('bom_items').select('parent_pn,child_pn,qty,item_type').in('parent_pn', parents)
   return { rows: data || [], exploded: false }
 }
+// [v23.279] DOES THIS BILL-OF-MATERIALS LINE DECIDE WHETHER THE PRODUCT CAN BE BUILT? Boxes, labels, stickers and inserts never do. This is bomMaxBuild's own rule, moved here unchanged so the
+// "what else shares this part?" recheck uses exactly the same one: a line that cannot change the answer is not worth re-checking a product for.
+type PackInfo = { cat: string, desc: string, pk: boolean | null }
+const NONRAW_SUPPLY_CATS = ['box', 'boxes', 'packaging', 'packing', 'carton', 'cartons', 'label', 'labels', 'shipping', 'bulk pieces', 'sticker', 'stickers', 'decal', 'decals', 'rebate', 'rebate card', 'rebate cards', 'marketing', 'insert', 'inserts', 'literature', 'card', 'cards', 'flyer', 'flyers', 'brochure', 'brochures']
+const NONRAW_SUPPLY_KW = ['sticker', 'decal', 'rebate', 'flyer', 'brochure', 'mailer', 'pamphlet']
+function bomLineCounts(pr: PackInfo | undefined, childPn: string, itemType: string): boolean {
+  if (pr && pr.pk === true) return false    // marked as packaging on the part
+  if (pr && pr.pk === false) return true    // marked as a real part on the part: no guess overrides it
+  if (itemType === 'packaging') return false
+  if (pr) {
+    const c = pr.cat
+    if (c) {
+      const top = c.split('/')[0].trim()
+      if (NONRAW_SUPPLY_CATS.includes(c) || NONRAW_SUPPLY_CATS.includes(top)) return false
+    }
+    if (NONRAW_SUPPLY_KW.some(k => pr.desc.includes(k) || childPn.toLowerCase().includes(k))) return false
+  }
+  return true
+}
+// What the rule above needs to know about each part, remembered for a minute. If it cannot be read the part counts as a real one: that only means more checking, never less.
+const _packCache = new Map<string, { t: number, v: PackInfo | undefined }>()
+async function packInfoOf(pns: string[]): Promise<Record<string, PackInfo | undefined>> {
+  const now = Date.now(), out: Record<string, PackInfo | undefined> = {}, ask: string[] = []
+  for (const p of new Set(pns)) { const c = _packCache.get(p); if (c && now - c.t < 60000) out[p] = c.v; else ask.push(p) }
+  for (let i = 0; i < ask.length; i += 150) {
+    const part = ask.slice(i, i + 150)
+    let { data, error }: any = await db.from('parts').select('pn,category,description,is_packaging').in('pn', part)
+    if (error) ({ data, error } = await db.from('parts').select('pn,category,description').in('pn', part))
+    if (error) continue
+    for (const p of (data || []) as any[]) out[p.pn] = { cat: (p.category || '').toLowerCase(), desc: (p.description || '').toLowerCase(), pk: p.is_packaging === true ? true : (p.is_packaging === false ? false : null) }
+    for (const p of part) _packCache.set(p, { t: now, v: out[p] })
+  }
+  return out
+}
 async function bomMaxBuild(pn: string, netStock?: (pn: string, stock: number) => number): Promise<{ hasBOM: boolean, maxBuild: number }> {   // netStock (optional): what is left of an item's stock after open orders have claimed theirs
   pn = await canonicalPn(pn) // [v23.96] callers may hand us the Shopify SKU; the bill of materials is keyed by the canonical pn
   const bomOf: Record<string, { child_pn: string, qty: number, item_type: string }[]> = {}
@@ -706,23 +749,7 @@ async function bomMaxBuild(pn: string, netStock?: (pn: string, stock: number) =>
   // real part like "Products/Drivetrain/DUMPBOXES" as packaging purely because of a name
   // collision - matching only the exact full category or its top-level "Category/Subcategory"
   // segment avoids that.
-  const NONRAW_SUPPLY_CATS = ['box', 'boxes', 'packaging', 'packing', 'carton', 'cartons', 'label', 'labels', 'shipping', 'bulk pieces', 'sticker', 'stickers', 'decal', 'decals', 'rebate', 'rebate card', 'rebate cards', 'marketing', 'insert', 'inserts', 'literature', 'card', 'cards', 'flyer', 'flyers', 'brochure', 'brochures']
-  const NONRAW_SUPPLY_KW = ['sticker', 'decal', 'rebate', 'flyer', 'brochure', 'mailer', 'pamphlet']
-  const inc = (i: { child_pn: string, item_type: string }): boolean => {
-    const pr = partRec[i.child_pn]
-    if (pr && pr.pk === true) return false    // marked as packaging on the part
-    if (pr && pr.pk === false) return true    // marked as a real part on the part: no guess overrides it
-    if (i.item_type === 'packaging') return false
-    if (pr) {
-      const c = pr.cat
-      if (c) {
-        const top = c.split('/')[0].trim()
-        if (NONRAW_SUPPLY_CATS.includes(c) || NONRAW_SUPPLY_CATS.includes(top)) return false
-      }
-      if (NONRAW_SUPPLY_KW.some(k => pr.desc.includes(k) || i.child_pn.toLowerCase().includes(k))) return false
-    }
-    return true
-  }
+  const inc = (i: { child_pn: string, item_type: string }): boolean => bomLineCounts(partRec[i.child_pn], i.child_pn, i.item_type)   // [v23.279] the rule itself is bomLineCounts, above
   const isSub = (i: { child_pn: string, item_type: string }): boolean => (i.child_pn in asmRec) || i.item_type === 'assembly' || i.item_type === 'subassembly'
   const ub = (node: string, d: number): number => {
     if (d > 6) return 0
@@ -928,7 +955,8 @@ async function syncShopifyBackorder(pn: string, newOh: number, trigger: string =
 // parts changed. Now it keeps climbing through every parent that is not a finished good (sub-assemblies, hardware packs,
 // anything not Shopify-managed) until it reaches the finished goods, and keeps going above a finished good too (bundles).
 // [v23.96] The part is resolved to its canonical item first, and the BOM is searched under every name it may be stored by.
-async function cascadeShopifyBackorder(childPn: string, seen: Set<string> = new Set(), opts: { onlyIfChanged?: boolean, cap?: number } = {}): Promise<void> {
+async function cascadeShopifyBackorder(childPn: string, seen: Set<string> = new Set(), opts: { onlyIfChanged?: boolean, cap?: number, stopAt?: number } = {}): Promise<void> {
+  if (opts.stopAt && Date.now() > opts.stopAt) return   // [v23.279] out of time: the 10-minute backorder audit covers whatever is left
   const it = await resolveItem(childPn)
   const canon = it ? it.pn : childPn
   if (seen.has(canon) || seen.size > (opts.cap || 60)) return
@@ -936,17 +964,21 @@ async function cascadeShopifyBackorder(childPn: string, seen: Set<string> = new 
   const keys = [...new Set([childPn, canon, ...(it && it.new_sku ? [it.new_sku] : [])])]
   let boms: any[] | null = null
   if (explodedAvailable()) {   // [v23.115] the exploded view lists a part inside a kit as a child of the product, so the parents are found directly
-    const r = await db.from('bom_items_exploded').select('parent_pn').in('child_pn', keys)
+    const r = await db.from('bom_items_exploded').select('parent_pn,child_pn,item_type').in('child_pn', keys)
     if (!r.error) boms = r.data || []; else noteExplodedError(r.error)
   }
   if (boms === null) {   // the view is not there: the plain BOM, plus the kits that contain the part (as in v23.114)
     const kits = await loadKitMap(); for (const kp of Object.keys(kits)) if (kits[kp].some((i) => keys.includes(i.pn))) keys.push(kp)
-    const r = await db.from('bom_items').select('parent_pn').in('child_pn', keys); boms = r.data || []
+    const r = await db.from('bom_items').select('parent_pn,child_pn,item_type').in('child_pn', keys); boms = r.data || []
   }
+  // [v23.279] a box or a label is in nearly every product and never decides whether one can be built, so nothing above such a line needs checking
+  const info = boms.length ? (await packInfoOf([canon]))[canon] : undefined
+  boms = boms.filter((b: any) => bomLineCounts(info, canon, b.item_type))
     const parentPns = [...new Set((boms || []).map((b: any) => b.parent_pn))]
   if (!parentPns.length) return
   const { data: parents } = await db.from('assemblies').select('pn,new_sku,total_on_hand,discontinued,stage,is_subassembly,category').in('pn', parentPns)
   for (const parent of (parents || [])) {
+    if (opts.stopAt && Date.now() > opts.stopAt) return
     if (isEligibleForBackorderSync(parent) && !seen.has('S:' + parent.pn)) {
       seen.add('S:' + parent.pn)
       if ((Number(parent.total_on_hand) || 0) - (await openDemandFor(parent.pn, (parent as any).new_sku)) <= 0) await syncShopifyBackorder(parent.pn, parent.total_on_hand || 0, 'shipstation_webhook', opts.onlyIfChanged ? { onlyIfChanged: true } : {})   // [v23.86] only a finished good with nothing on hand can change state when a component's stock changes
@@ -957,19 +989,20 @@ async function cascadeShopifyBackorder(childPn: string, seen: Set<string> = new 
 
 // [v23.120] An order placed, cancelled or edited changes what is claimed of every part inside the product it is for, so every OTHER product that shares one of those parts may have just gone on (or come off) backorder.
 // Walks down from the product to its parts and sub-assemblies and re-checks everything that uses them; only what actually changed is written to Shopify.
-async function recheckSharedParts(pn: string): Promise<void> {
+async function recheckSharedParts(pn: string, stopAt?: number): Promise<void> {
   const kids = new Set<string>(); let frontier = [await canonicalPn(pn)]; let depth = 0
   while (frontier.length && depth <= 6) {
     const read = await readBomRows(frontier)
     let rows: any[] = read.rows || []
     if (!read.exploded) rows = expandKitRows(rows, await loadKitMap())
     const alias = await aliasToCanonical(rows.map((r: any) => r.child_pn))
+    const info = await packInfoOf(rows.map((r: any) => alias[r.child_pn] || r.child_pn))   // [v23.279] packaging is left out: see bomLineCounts
     const next: string[] = []
-    for (const r of rows) { const c = alias[r.child_pn] || r.child_pn; if (!kids.has(c)) { kids.add(c); next.push(c) } }
+    for (const r of rows) { const c = alias[r.child_pn] || r.child_pn; if (!bomLineCounts(info[c], c, r.item_type)) continue; if (!kids.has(c)) { kids.add(c); next.push(c) } }
     frontier = next; depth++
   }
   const seen = new Set<string>([await canonicalPn(pn), 'S:' + (await canonicalPn(pn))])
-  for (const c of [...kids].slice(0, 80)) await cascadeShopifyBackorder(c, seen, { onlyIfChanged: true, cap: 400 })
+  for (const c of [...kids].slice(0, 80)) await cascadeShopifyBackorder(c, seen, { onlyIfChanged: true, cap: 400, stopAt })
 }
 
 async function deductForShipment(pn: string, qty: number, tracking: string, orderRef: string, lineId?: string): Promise<boolean> {
@@ -1203,7 +1236,7 @@ async function voidSweep(): Promise<any> {
 // [v23.77 #1] Who may call this function's ACTIONS (webhooks are separate and never gated). Mode comes from
 // the EDGE_AUTH_MODE secret: 'log' (default - allow, but record every call without an ERP login in error_log
 // so you can see which tool still needs updating), 'enforce' (refuse them), 'off'.
-const EDGE_BUILD = 'v23.260'
+const EDGE_BUILD = 'v23.279'
 const _gateLogged: Record<string, number> = {}
 function isShipStationUrl(raw: string): boolean {
   try {
@@ -1558,17 +1591,23 @@ async function handleRequest(req: Request): Promise<Response> {
     _needCache = null   // an order was placed, cancelled or edited: what is claimed has changed
     const pns: string[] = Array.isArray(body.pns) ? body.pns.map((x: any) => String(x).trim()).filter(Boolean).slice(0, 20) : []
     const done: string[] = []
+    const stopAt = Date.now() + 60000   // [v23.279] well inside the 150-second limit. The ordered products themselves are always done first; anything not reached is covered by the 10-minute backorder audit
     for (const raw of pns) {
       try {
         const it = await resolveItem(raw)
         const target = it ? await onHandOf(it.pn) : null
         if (!target) continue
         await syncShopifyBackorder(target.row.pn, target.oh, 'order_event', { onlyIfChanged: true })
-        try { await recheckSharedParts(target.row.pn) } catch (e) { console.warn('[SS] shared-part recheck failed for', raw, e) }
         done.push(target.row.pn)
       } catch (e) { console.warn('[SS] resync_backorder failed for', raw, e) }
     }
-    return json({ ok: true, rechecked: done.length, pns: done })
+    for (const p of done) {
+      if (Date.now() > stopAt) break
+      try { await recheckSharedParts(p, stopAt) } catch (e) { console.warn('[SS] shared-part recheck failed for', p, e) }
+    }
+    const cut = Date.now() > stopAt
+    if (cut) console.log('[SS] resync_backorder stopped at its time limit; the backorder audit will finish', pns.join(','))
+    return json({ ok: true, rechecked: done.length, pns: done, stopped_early: cut })
   }
   if (body.action === 'backorder_audit') return json(await backorderAudit(Math.min(Math.max(parseInt(body.limit) || 25, 1), 40)))
   if (body.action === 'void_sweep') return json(await voidSweep())
