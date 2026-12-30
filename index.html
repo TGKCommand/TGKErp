@@ -724,7 +724,7 @@ body.tgk-search-open .search-wrap input{width:100%}
 <script>
 const SUPA_URL = 'https://piamamighqiielfztgic.supabase.co';
 const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBpYW1hbWlnaHFpaWVsZnp0Z2ljIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc4NjkxMzUsImV4cCI6MjA5MzQ0NTEzNX0.YwLflTw6F4cRzmY78QoAY6Zud2IHGVP5xL_yvMFxheA';
-const TGK_ERP_VERSION = 'v23.276';
+const TGK_ERP_VERSION = 'v23.277';
 const TGK_ERP_BUILD_DATE = '2026-12-28';
 let db = null;
 // [v23.77 #1] Every call this app makes to its own edge functions carries the signed-in user's login, so the
@@ -25401,14 +25401,59 @@ const REPORT_DEFS = [
   {id:'resolution_monthly',cat:'Warranty', label:'Resolution Monthly Rollup',icon:'<span class="ic ic-calendar"></span>', desc:'Claims + shipment errors per month with costs and avg resolution days'},
 ];
 
+/* ===== [v23.277] INVENTORY VALUE: one calculation for the report and the snapshot, with a choice of what counts =====
+   Every item sits in exactly one group. A group that is not ticked still shows its value, it just stays out of the total. The saved standard (settings: inv_value_opts) is what the snapshot uses. */
+var IV_GROUPS=[['raw','Raw parts','bought parts in regular use'],['fg','Finished goods','at the cost of their parts, not MSRP'],['sub','Subassemblies and hardware packs','at the cost of their parts'],['pack','Packaging and boxes',''],['slow','Parts not used in 6 months','no sale or build used them, none bought'],['dev','Parts in development',''],['disc','Discontinued','parts and assemblies'],['way','On the way from vendors','open POs marked In Transit']];
+var IV_STD={cost:'file',on:{raw:true,fg:true,sub:true,pack:true,slow:true,dev:true,disc:false,way:false}};
+var IV_COST={file:'Cost on file',avg:'Average paid, 12 months',last:'Last price paid'};
+function ivStd(){var x=S.settings&&S.settings.inv_value_opts;return {cost:(x&&IV_COST[x.cost]&&x.cost)||IV_STD.cost,on:Object.assign({},IV_STD.on,(x&&x.on)||{})};}
+function ivOpts(){return S._ivOpts||(S._ivOpts=ivStd());}
+function ivSame(a,b){return a.cost===b.cost&&IV_GROUPS.every(function(g){return !!a.on[g[0]]===!!b.on[g[0]];});}
+function ivTick(k){var o=ivOpts();o.on[k]=!o.on[k];S.rptState.preview=null;render();}
+function ivCost(c){ivOpts().cost=c;S.rptState.preview=null;render();}
+async function ivSave(){var o=JSON.parse(JSON.stringify(ivOpts()));try{var x=await db.from('settings').upsert({key:'inv_value_opts',value:o},{onConflict:'key'});if(x&&x.error)throw new Error(x.error.message);S.settings.inv_value_opts=o;toast('Saved. Snapshots use this from now on.');render();}catch(e){toast('Not saved: '+e.message,6000);}}
+function ivPaid(){var cut=daysAgo(365),W={};(S.purchases||[]).forEach(function(po){if(['Draft','Cancelled','Lost'].indexOf(po.status)>=0||String(po.order_date||'')<cut)return;(S.poLines[po.id]||[]).forEach(function(l){var q=Number(l.qty_ordered)||0,c=Number(l.unit_cost)||0;if(!(q>0&&c>0)||l.source_reason||isShippingLine(l))return;var p=partByPn(l.pn);if(!p)return;var w=W[p.pn]||(W[p.pn]=[0,0]);w[0]+=q;w[1]+=q*c;});});return W;}
+function ivUsed(){   // parts any order in the last 6 months took, through every level
+  var cut=daysAgo(180),u={},sold={};(S.sales||[]).forEach(function(l){if(String(l.sale_date||'').slice(0,10)>=cut&&l.fulfillment_status!=='Cancelled'&&l.pn)sold[l.pn]=1;});
+  var walk=function(pn,d){if(d>7)return;var a=findAsm(pn);if(a){if(u['a:'+a.pn])return;u['a:'+a.pn]=1;(bomsEff()[a.pn]||[]).forEach(function(b){walk(b.child_pn,d+1);});return;}var p=partByPn(pn);if(p)u[p.pn]=1;};
+  Object.keys(sold).forEach(function(pn){walk(pn,0);});
+  (S.purchases||[]).forEach(function(po){if(String(po.order_date||'')>=cut&&po.status!=='Cancelled')(S.poLines[po.id]||[]).forEach(function(l){var p=l.pn&&partByPn(l.pn);if(p)u[p.pn]=1;});});
+  return u;}
+function ivCalc(o){
+  var paid=o.cost==='avg'?ivPaid():null,memo={},used=ivUsed(),rows=[],odd=[],cut=daysAgo(180);
+  var pc=function(p){var fr=freightPerUnit(p.pn),b=Number(p.unit_cost)||0;if(o.cost==='avg'&&paid[p.pn])b=paid[p.pn][1]/paid[p.pn][0];else if(o.cost==='last'&&Number(p.last_cost)>0)b=Number(p.last_cost);else if(!(b>0))b=Number(p.last_cost)||0;return b>0?b+fr:0;};
+  var ac=function(pn,d){if((d||0)>7)return 0;if(memo[pn]!==undefined)return memo[pn];memo[pn]=0;var t=0;(bomsEff()[pn]||[]).forEach(function(b){var a=findAsm(b.child_pn),p=a?null:partByPn(b.child_pn);t+=(a?ac(a.pn,(d||0)+1):p?pc(p):(Number(b.unit_cost)||0))*(Number(b.qty)||1);});return (memo[pn]=t);};
+  var add=function(g,type,pn,desc,v,q,c){rows.push({g:g,type:type,pn:pn,desc:desc||'',vendor:v||'',q:q,c:c,v:q*c});};
+  S.parts.forEach(function(p){var q=Number(p.total_unpckgd)||0;if(!(q>0))return;var c=pc(p);
+    if(q>=900000){odd.push(dispPn(p)+' ('+q.toLocaleString()+' units)');return;}
+    var g=p.discontinued?'disc':isPackagingOrSupplyPart(p.pn,'part')?'pack':p.stage==='dev'?'dev':(!used[p.pn]&&String(p.created_at||'').slice(0,10)<cut)?'slow':'raw';add(g,'Part',p.pn,p.description,p.vendor,q,c);});
+  S.assemblies.forEach(function(a){var q=Number(a.total_on_hand)||0;if(!(q>0))return;add(a.discontinued?'disc':(a.is_subassembly||isHWPack(a.pn))?'sub':'fg',isHWPack(a.pn)?'Hardware pack':a.is_subassembly?'Subassembly':'Finished good',dispPn(a),a.description,'',q,ac(a.pn,0));});
+  S.purchases.forEach(function(po){if(po.status!=='In Transit')return;(S.poLines[po.id]||[]).forEach(function(l){if(!l.pn||isShippingLine(l))return;var q=poLineRem(l),c=Number(l.unit_cost)||0;if(q>0)add('way','On the way',dispSku(l.pn)||l.pn,l.description,po.vendor,q,c);});});
+  var G={},tot=0;IV_GROUPS.forEach(function(g){G[g[0]]={n:0,v:0};});rows.forEach(function(x){G[x.g].n++;G[x.g].v+=x.v;});IV_GROUPS.forEach(function(g){if(o.on[g[0]])tot+=G[g[0]].v;});
+  return {rows:rows,G:G,total:tot,odd:odd,zero:rows.filter(function(x){return o.on[x.g]&&!(x.c>0);}).length};
+}
+function ivControlsHtml(){
+  var o=ivOpts(),r=ivCalc(o),std=ivStd(),same=ivSame(o,std);
+  return '<div class="iv"><div class="iv-h"><div><small>Inventory value</small><b>'+fc(r.total)+'</b></div><label>Cost used<select class="form-input" onchange="ivCost(this.value)">'+Object.keys(IV_COST).map(function(k){return '<option value="'+k+'"'+(o.cost===k?' selected':'')+'>'+IV_COST[k]+'</option>';}).join('')+'</select></label>'
+    +(same?'<span class="t3s">This is your standard. Snapshots use it.</span>':'<button class="btn btn-sm btn-primary" onclick="ivSave()">Save as our standard</button><button class="btn btn-sm" onclick="S._ivOpts=null;S.rptState.preview=null;render()">Reset</button>')+'</div>'
+    +'<div class="iv-l">'+IV_GROUPS.map(function(g){var x=r.G[g[0]],on=!!o.on[g[0]];return '<label class="iv-r'+(on?'':' off')+'"><input type="checkbox" '+(on?'checked ':'')+'onchange="ivTick(\''+g[0]+'\')"><span><b>'+g[1]+'</b>'+(g[2]?'<small>'+g[2]+'</small>':'')+'</span><i>'+x.n+' item'+(x.n===1?'':'s')+'</i><u>'+fc(x.v)+'</u></label>';}).join('')+'</div>'
+    +(r.odd.length?'<p class="iv-w">Left out, the count looks like a placeholder: '+escHtml(r.odd.join(', '))+'. Fix the stock number to count it.</p>':'')+(r.zero?'<p class="iv-w">'+r.zero+' counted item'+(r.zero===1?' has':'s have')+' no cost, so '+(r.zero===1?'it adds':'they add')+' $0.</p>':'')+'</div>';
+}
+function ivReport(){
+  var o=ivOpts(),r=ivCalc(o),nm={};IV_GROUPS.forEach(function(g){nm[g[0]]=g[1];});
+  var cols=['Part #','Description','On Hand','Unit Cost ($)','Total Value ($)','Group','Vendor'],data=r.rows.filter(function(x){return o.on[x.g];}).sort(function(a,b){return b.v-a.v;}).map(function(x){return {'Group':nm[x.g],'Type':x.type,'Part #':x.pn,'Description':x.desc,'Vendor':x.vendor,'On Hand':x.q,'Unit Cost ($)':+x.c.toFixed(4),'Total Value ($)':+x.v.toFixed(2)};});
+  var blank={'Type':'','Description':'','Vendor':'','On Hand':'','Unit Cost ($)':''};
+  IV_GROUPS.forEach(function(g){if(o.on[g[0]])data.push(Object.assign({'Group':g[1],'Part #':'\u2014 SUBTOTAL \u2014'},blank,{'Total Value ($)':+r.G[g[0]].v.toFixed(2)}));});
+  data.push(Object.assign({'Group':'','Part #':'\u2014 TOTAL \u2014'},blank,{'Total Value ($)':+r.total.toFixed(2)}));
+  return {cols:cols,data:data,note:IV_COST[o.cost]+'. Not counted: '+(IV_GROUPS.filter(function(g){return !o.on[g[0]];}).map(function(g){return g[1].toLowerCase()+' ('+fc(r.G[g[0]].v)+')';}).join(', ')||'nothing')+'.'};
+}
 window.takeValuationSnapshot=async function(){
   // Inventory valuation: raw parts at unit_cost + finished goods at BOM cost. Stored in settings under a dated key.
-  var partsVal=0,partsUnits=0;
-  S.parts.forEach(function(p){if(p.discontinued)return;var oh=Math.max(0,p.total_unpckgd||0);partsVal+=oh*valuationUnitCost(p);partsUnits+=oh;});
-  var fgVal=0,fgUnits=0;
-  S.assemblies.forEach(function(a){if(a.discontinued)return;var oh=Math.max(0,a.total_on_hand||0);if(!oh)return;var c=(typeof bomCostOf==='function'?bomCostOf(a.pn,0):0)||0;fgVal+=oh*c;fgUnits+=oh;});
-  var snap={date:new Date().toISOString().slice(0,10),taken_at:new Date().toISOString(),by:S.currentUser||null,
-    parts_value:+partsVal.toFixed(2),parts_units:partsUnits,fg_value:+fgVal.toFixed(2),fg_units:fgUnits,total_value:+(partsVal+fgVal).toFixed(2)};
+  var o=ivStd(),r=ivCalc(o),pv=0,pu=0,fv=0,fu=0;   // [v23.277] the saved standard: what counts, and which cost
+  r.rows.forEach(function(x){if(!o.on[x.g])return;if(x.type==='Part'||x.type==='On the way'){pv+=x.v;pu+=x.q;}else{fv+=x.v;fu+=x.q;}});
+  var snap={date:centralDateOnly(),taken_at:new Date().toISOString(),by:S.currentUser||null,
+    parts_value:+pv.toFixed(2),parts_units:pu,fg_value:+fv.toFixed(2),fg_units:fu,total_value:+(pv+fv).toFixed(2),
+    opts:o,groups:Object.keys(r.G).reduce(function(m,k){m[k]=+r.G[k].v.toFixed(2);return m;},{})};
   var key='inv_valuation_'+snap.date;
   try{
     await db.from('settings').upsert({key:key,value:snap,updated_at:new Date().toISOString()},{onConflict:'key'});
@@ -25555,7 +25600,7 @@ function renderReports(){
         </div>
         ${rptNoteHtml(rows,def,dr,customFrom,customTo)}
  ${def.id==='margin_promo'?rptPromoControlsHtml():''}
- ${def.id==='sku_lookup'?rptSkuControlsHtml():''}${def.id==='msrp_review'?rptMsrpControlsHtml():''}${def.id==='order_tiers'?rptTierControlsHtml():''}
+ ${def.id==='sku_lookup'?rptSkuControlsHtml():''}${def.id==='msrp_review'?rptMsrpControlsHtml():''}${def.id==='inv_valuation'?ivControlsHtml():''}${def.id==='order_tiers'?rptTierControlsHtml():''}
  ${hasDates?`<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
           <span class="t3s">Range:</span>
           ${DATE_PRESETS.map(p=>`<button class="filter-chip ${dr===p.key?'on-teal':''}" onclick="S.rptState={...S.rptState,dateRange:'${p.key}',preview:null};render()">${p.label}</button>`).join('')}
@@ -26407,16 +26452,7 @@ function buildReportRows(id, preset, customFrom, customTo){
     case 'inv_valuation':{
       // [v23.57] Raw parts at unit cost PLUS finished goods and subassemblies at BOM cost: exactly what the Inventory Valuation
       // Snapshot records, so the two totals now agree. This report used to list raw parts only.
-      const cols=['Type','Part #','Description','Vendor','On Hand','Unit Cost ($)','Total Value ($)'];
-      let pv=0,fv=0;
-      const parts=S.parts.filter(p=>!p.discontinued&&(p.total_unpckgd||0)>0).map(p=>{const oh=p.total_unpckgd||0,uc=valuationUnitCost(p);pv+=oh*uc;return{'Type':'Part','Part #':p.pn,'Description':p.description||'','Vendor':p.vendor||'','On Hand':oh,'Unit Cost ($)':+uc.toFixed(4),'Total Value ($)':+(oh*uc).toFixed(2)};});
-      const fgs=S.assemblies.filter(a=>!a.discontinued&&(a.total_on_hand||0)>0).map(a=>{const oh=a.total_on_hand||0,bc=(typeof bomCostOf==='function'?bomCostOf(a.pn,0):0)||0;fv+=oh*bc;return{'Type':a.is_subassembly?'Subassembly':'Finished good','Part #':dispPn(a),'Description':a.description||'','Vendor':'','On Hand':oh,'Unit Cost ($)':+bc.toFixed(4),'Total Value ($)':+(oh*bc).toFixed(2)};});
-      const data=parts.concat(fgs).sort((a,b)=>b['Total Value ($)']-a['Total Value ($)']);
-      const blank={'Description':'','Vendor':'','On Hand':'','Unit Cost ($)':''};
-      data.push({'Type':'','Part #':'\u2014 PARTS SUBTOTAL \u2014',...blank,'Total Value ($)':+pv.toFixed(2)});
-      data.push({'Type':'','Part #':'\u2014 FINISHED GOODS SUBTOTAL \u2014',...blank,'Total Value ($)':+fv.toFixed(2)});
-      data.push({'Type':'','Part #':'\u2014 TOTAL \u2014',...blank,'Total Value ($)':+(pv+fv).toFixed(2)});
-      return{cols,data,note:'Raw parts at unit cost plus finished goods and subassemblies at BOM cost, the same as the Inventory Valuation Snapshot. Discontinued items are excluded (see Discontinued Inventory).'};
+      return ivReport();
     }
 
     case 'inv_reorder':{
@@ -52513,5 +52549,7 @@ html body #content table.m-cards.rescols[data-tid="sales"] tbody tr td:nth-child
 }
 </style>
 <style>html body table[data-pq] tr.pl-grp td{padding:7px 14px!important;background:rgba(13,148,136,.1)!important;border-top:2px solid rgba(13,148,136,.3);border-bottom:1px solid rgba(13,148,136,.2);cursor:default}.pl-grp div,.pq-grp div{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}.pq-grp{padding:14px 2px 6px}.pq-grp b,table[data-pq] .pl-grp b{font-size:14px}.pq-grp span,table[data-pq] .pl-grp span{font-size:12px;color:var(--text3)}.pq-s{display:block;font-size:11px;line-height:1.35;color:var(--text3);margin-top:3px;font-weight:500;white-space:normal}.pq-s.bad{color:var(--red)}.kpi.pq-on{box-shadow:inset 0 -4px 0 var(--teal)}</style>
+<style>.iv{margin:0 0 12px;padding:14px 16px;background:var(--bg1);border:1px solid var(--border);border-radius:var(--r-md)}.iv-h{display:flex;align-items:flex-end;gap:18px;flex-wrap:wrap;padding-bottom:12px}.iv-h small{display:block;font-size:var(--t-sm);color:var(--text3)}.iv-h b{font-size:26px;line-height:1.1}.iv-h label{display:flex;flex-direction:column;gap:3px;font-size:var(--t-sm);color:var(--text3);margin-left:auto}.iv-h>.btn,.iv-h>.t3s{margin-bottom:4px}.iv-r{display:flex;align-items:center;gap:12px;padding:8px 2px;border-top:1px solid var(--border);cursor:pointer;font-size:var(--t-md)}.iv-r span{flex:1;min-width:0}.iv-r small{color:var(--text3);font-size:var(--t-sm);margin-left:8px}.iv-r i{font-style:normal;color:var(--text3);font-size:var(--t-sm);width:80px;text-align:right}.iv-r u{text-decoration:none;font-weight:700;width:110px;text-align:right}.iv-r.off b,.iv-r.off u{color:var(--text3);font-weight:500}.iv-w{margin:10px 0 0;font-size:var(--t-sm);color:var(--orange)}
+@media(max-width:768px){.iv-h label{margin-left:0;width:100%}.iv-r small{display:block;margin:1px 0 0}.iv-r i{display:none}.iv-r u{width:auto}}</style>
 </body>
 </html>
